@@ -1,5 +1,5 @@
 /**
- * Settings › Agents › Coding Agents: one searchable list of every agent, those this machine can run first
+ * Agent Setup lists every agent, with those this machine can run first
  * (built in, installed from the ACP Registry, or defined in an agent file), then those it
  * can install. The selected agent's page holds its actions, the settings its new tasks
  * start with, and how it is launched. Launch edits are staged until Apply; installs run in
@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import type {
   AgentConfigOption,
+  AgentModelCatalog,
   AgentProvider,
   AgentRegistry,
   CustomAgentInput,
@@ -21,8 +22,10 @@ import clsx from "clsx";
 import { Button, Dialog, Icon, IconButton, Input, List, ProgressBar, SearchField, Select, Spinner, T } from "@/ui";
 import { useSettingsForm } from "@/workbench/contributions";
 import { confirm } from "@/workbench/messages";
-import { isPerModelOption } from "./composerModel";
-import { providerIcon } from "./model";
+import { LocalCliUpdate } from "./LocalCliUpdate";
+import { approvalDefaults, cursorModelDefaults, isPerModelOption } from "./composerModel";
+import { providerIcon, slugifyId } from "./model";
+import { useAgents } from "./store";
 import {
   DISTRIBUTION_LABEL,
   afterInstall,
@@ -35,6 +38,10 @@ import {
 import styles from "./AgentList.module.css";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const COPILOT_GITHUB_ACCOUNT_ENV = "OPENIDEA_COPILOT_GITHUB_ACCOUNT";
+
+const launchEnv = (env: Record<string, string>) =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => name !== COPILOT_GITHUB_ACCOUNT_ENV));
 
 /** How often the page checks on installs it did not start. */
 const BACKGROUND_POLL_MS = 1500;
@@ -94,9 +101,19 @@ export function agentRows(providers: AgentProvider[], registry: RegistryAgent[],
   ];
 }
 
+/** Live registry update version once loaded, falling back to the cached provider snapshot before it arrives. */
+function registryUpdate(provider: AgentProvider | null, registry?: RegistryAgent | null): string | null {
+  if (provider && provider.source.kind !== "registry") return null;
+  if (registry) return registry.installed != null && registry.update ? registry.version : null;
+  return provider?.source.kind === "registry" ? provider.source.update : null;
+}
+
 /** What the agent needs, if anything, as a trailing tag in the list. */
-export function agentStatus(agent: AgentProvider): { label: string; tone: "muted" | "accent" } | null {
-  if (agent.source.kind === "registry" && agent.source.update) return { label: "Update", tone: "accent" };
+export function agentStatus(
+  agent: AgentProvider,
+  registry?: RegistryAgent | null,
+): { label: string; tone: "muted" | "accent" } | null {
+  if (registryUpdate(agent, registry)) return { label: "Update", tone: "accent" };
   if (agent.commandOverridden || agent.source.kind === "custom") return { label: "Custom", tone: "accent" };
   if (!agent.installed) return { label: "Not found", tone: "muted" };
   return null;
@@ -104,8 +121,8 @@ export function agentStatus(agent: AgentProvider): { label: string; tone: "muted
 
 function AgentItem({ agent, working }: { agent: Agent; working: boolean }) {
   const status = agent.provider
-    ? agentStatus(agent.provider)
-    : agent.registry?.installed != null && agent.registry.update
+    ? agentStatus(agent.provider, agent.registry)
+    : registryUpdate(null, agent.registry)
       ? ({ label: "Update", tone: "accent" } as const)
       : null;
   return (
@@ -509,8 +526,7 @@ function Details({
   const installed = provider?.source.kind === "registry" || (!provider && registry?.installed != null);
   const isCustom = provider?.source.kind === "custom";
   const canInstall = registry?.distribution != null;
-  const update =
-    provider?.source.kind === "registry" ? provider.source.update : registry?.update ? registry.version : null;
+  const update = registryUpdate(provider, registry);
   const facts = provider
     ? [providerStatus(provider)]
     : [
@@ -612,14 +628,6 @@ function Details({
   );
 }
 
-/** Suggests an agent-file id for a display name (`"My Agent!"` → `"my-agent"`). */
-function slugifyId(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
 /** Splits arguments on whitespace, honoring single and double quotes. */
 function parseArgs(text: string): string[] {
   const out: string[] = [];
@@ -673,7 +681,7 @@ function CustomAgentModal({
     try {
       const trimmed = name.trim();
       const title = trimmed ? tx`Select ${trimmed}` : tx("Select executable");
-      const path = await backend.chooseExecutable(title, command);
+      const path = await backend.chooseExecutable(title, command, "desktop");
       if (path) setCommand(path);
       setError(null);
     } catch (e) {
@@ -818,13 +826,26 @@ function ProviderSettings({
     onChanged?.();
     return command === agent.defaultProgram ? "" : (command ?? "");
   });
-  const envBase = formatEnv(agent.env);
+  const accountBase = agent.env[COPILOT_GITHUB_ACCOUNT_ENV] ?? "";
+  const account = form.useExternal(`agents.${agent.id}.githubAccount`, accountBase, async (draft) => {
+    const next = { ...agent.env };
+    const value = draft.trim();
+    if (value) next[COPILOT_GITHUB_ACCOUNT_ENV] = value;
+    else delete next[COPILOT_GITHUB_ACCOUNT_ENV];
+    await backend.setEnv(agent.id, next);
+    await refresh();
+    onChanged?.();
+    return value;
+  });
+  const envBase = formatEnv(launchEnv(agent.env));
   const env = form.useExternal(`agents.${agent.id}.env`, envBase, async (draft) => {
     const parsed = parseEnv(draft);
+    const account = agent.env[COPILOT_GITHUB_ACCOUNT_ENV];
+    if (account) parsed[COPILOT_GITHUB_ACCOUNT_ENV] = account;
     await backend.setEnv(agent.id, parsed);
     await refresh();
     onChanged?.();
-    return formatEnv(parsed);
+    return formatEnv(launchEnv(parsed));
   });
   const [error, setError] = useState<string | null>(null);
   // An edit can have been staged by a previous page instance. Its Apply callback
@@ -836,6 +857,9 @@ function ProviderSettings({
   const envEditable = agent.commandReadOnlyReason !== "registry" && agent.commandReadOnlyReason !== "customAgent";
   return (
     <>
+      {value.trim() === current && agent.installed && agent.canCheckCliUpdate && (
+        <LocalCliUpdate key={agent.program} agent={agent} backend={backend} />
+      )}
       {agent.loginHint && (
         <Section title="Sign In">
           <p className={styles.text}>
@@ -844,10 +868,31 @@ function ProviderSettings({
         </Section>
       )}
       <Section title="New Tasks">
-        <AgentDefaults agent={agent} />
+        <AgentDefaults agent={agent} backend={backend} />
       </Section>
       <Section title="Launch">
         <div className={styles.form}>
+          {agent.id === "copilot" && (
+            <Row
+              label={<T>GitHub account</T>}
+              htmlFor={`agent-github-account-${agent.id}`}
+              hint={
+                <T>
+                  Leave empty to use the active GitHub CLI account. OpenIDEA resolves the token at launch and never
+                  stores it.
+                </T>
+              }
+            >
+              <Input
+                id={`agent-github-account-${agent.id}`}
+                mono
+                value={account.value}
+                disabled={account.saving}
+                placeholder="github-username"
+                onChange={(e) => account.set(e.target.value)}
+              />
+            </Row>
+          )}
           <Row label={<T>Command</T>}>
             <code className={styles.launch} title={launch}>
               {launch}
@@ -857,7 +902,7 @@ function ProviderSettings({
             <Row
               label={<T>Executable</T>}
               htmlFor={`agent-executable-${agent.id}`}
-              hint={<T>Leave empty to find the executable on PATH. Changes apply to new sessions.</T>}
+              hint={<T>Empty: found on PATH. Applies to new sessions.</T>}
             >
               <div className={styles.field}>
                 <Input
@@ -900,9 +945,7 @@ function ProviderSettings({
             <Row
               label={<T>Environment variables</T>}
               htmlFor={`agent-env-${agent.id}`}
-              hint={
-                <T>Passed to the agent process, replacing variables of the same name. Changes apply to new sessions.</T>
-              }
+              hint={<T>Override the agent process environment. Applies to new sessions.</T>}
             >
               <div className={styles.field}>
                 <Input
@@ -951,7 +994,14 @@ function LoginHint({ text }: { text: string }) {
   const translate = useTxTemplate();
   return translate(text)
     .split(/(`[^`]+`)/g)
-    .map((part, i) => (i % 2 === 1 ? <code key={i}>{part.slice(1, -1)}</code> : part));
+    .map((part, i) =>
+      i % 2 === 1 ? (
+        // oxlint-disable-next-line react/no-array-index-key -- code tokens can repeat; position is the identity
+        <code key={i}>{part.slice(1, -1)}</code>
+      ) : (
+        part
+      ),
+    );
 }
 
 function ExternalLink({ url, label }: { url: string; label: string }) {
@@ -964,29 +1014,117 @@ function ExternalLink({ url, label }: { url: string; label: string }) {
   );
 }
 
-/** The options a new task of `agent` starts with: each the agent's own default unless chosen. */
-export function defaultOptions(agent: AgentProvider, chosen: Record<string, string>): AgentConfigOption[] {
-  const base = agent.config.filter((o) => !isPerModelOption(o) && o.values.length > 1);
+/** The options a new task of `agent` starts with: each its effective default unless chosen. */
+export function defaultOptions(
+  agent: AgentProvider,
+  chosen: Record<string, string>,
+  newTaskApprovals: "bypass" | "ask" = "bypass",
+): AgentConfigOption[] {
+  const baseRaw = agent.config.filter((o) => !isPerModelOption(o) && o.values.length > 1);
+  const approvals = approvalDefaults(baseRaw, newTaskApprovals);
+  const base = baseRaw.map((o) => {
+    const policy = approvals[o.id];
+    return {
+      ...o,
+      defaultValue: o.defaultValue ?? o.current,
+      current: policy !== undefined && o.values.some((v) => v.value === policy) ? policy : o.current,
+    };
+  });
   const modelOption = base.find((o) => o.category === "model");
   const model = (modelOption && chosen[modelOption.id]) || modelOption?.current;
-  const levels = (model && agent.thoughtLevels?.[model]) || [];
-  return [...base, ...levels.filter((o) => o.values.length > 1)];
+  const rawLevels = (model && agent.thoughtLevels?.[model]) || [];
+  const modelDefaults = cursorModelDefaults(agent.id, rawLevels);
+  const levels = rawLevels
+    .filter((o) => o.values.length > 1)
+    .map((o) => {
+      const policy = modelDefaults[o.id];
+      return {
+        ...o,
+        defaultValue: o.defaultValue ?? o.current,
+        current: policy !== undefined && o.values.some((v) => v.value === policy) ? policy : o.current,
+      };
+    });
+  return [...base, ...levels];
 }
 
-function AgentDefaults({ agent }: { agent: AgentProvider }) {
+const MODEL_SETTINGS_POLL_MS = 600;
+
+function AgentDefaults({ agent, backend }: { agent: AgentProvider; backend: CommandsBackend }) {
   const form = useSettingsForm();
   const all = (form.useValue("agents.defaults") ?? {}) as Record<string, Record<string, string>>;
+  const newTaskApprovals = (form.useValue("agents.newTaskApprovals") as "bypass" | "ask" | undefined) ?? "bypass";
   const chosen = all[agent.id] ?? {};
-  const options = defaultOptions(agent, chosen);
+  const storeCatalog = useAgents((s) => s.modelCatalogs.get(agent.id));
+  const [fetchedCatalog, setFetchedCatalog] = useState<AgentModelCatalog | null>(null);
+  const catalog = fetchedCatalog?.provider === agent.id ? fetchedCatalog : storeCatalog;
+  const effectiveAgent = useMemo<AgentProvider>(() => {
+    if (!catalog) return agent;
+    return {
+      ...agent,
+      config: catalog.config.length ? catalog.config : agent.config,
+      thoughtLevels: { ...agent.thoughtLevels, ...catalog.thoughtLevels },
+    };
+  }, [agent, catalog]);
+  const options = defaultOptions(effectiveAgent, chosen, newTaskApprovals);
+  const modelOption = options.find((o) => o.category === "model");
+  const selectedModel = (modelOption && chosen[modelOption.id]) || modelOption?.current || null;
+  const unknownModelSettings =
+    !!selectedModel &&
+    !!modelOption?.values.some((v) => v.value === selectedModel) &&
+    !Object.hasOwn(effectiveAgent.thoughtLevels ?? {}, selectedModel);
+  const refreshModels = backend.refreshModels;
+  const fetchKey =
+    agent.installed && refreshModels && selectedModel && unknownModelSettings ? `${agent.id}:${selectedModel}` : null;
+  const [settledKey, setSettledKey] = useState<string | null>(null);
+  const loadingModel = fetchKey !== null && settledKey !== fetchKey;
+
+  useEffect(() => {
+    if (!fetchKey || !refreshModels || !selectedModel) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      try {
+        const next = await refreshModels(agent.id, selectedModel);
+        if (!live) return;
+        setFetchedCatalog(next);
+        if (next.refreshing && !Object.hasOwn(next.thoughtLevels ?? {}, selectedModel)) {
+          timer = setTimeout(() => void poll(), MODEL_SETTINGS_POLL_MS);
+        } else {
+          setSettledKey(fetchKey);
+        }
+      } catch {
+        if (live) setSettledKey(fetchKey);
+      }
+    };
+    void poll();
+    return () => {
+      live = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [agent.id, fetchKey, refreshModels, selectedModel]);
+
   if (!options.length)
     return (
       <p className={styles.text}>
         <T>The agent's models and modes can be chosen here after its first session.</T>
       </p>
     );
+  const baseIds = new Set(effectiveAgent.config.filter((o) => !isPerModelOption(o)).map((o) => o.id));
   const choose = (id: string, value: string) => {
     const { [id]: _, ...rest } = chosen;
-    const next = value ? { ...rest, [id]: value } : rest;
+    const next: Record<string, string> = value ? { ...rest, [id]: value } : { ...rest };
+    // Prune stale per-model defaults when switching to a model whose options are already known.
+    if (modelOption && id === modelOption.id) {
+      const nextModel = value || modelOption.current;
+      const nextLevels = nextModel ? effectiveAgent.thoughtLevels?.[nextModel] : undefined;
+      if (nextLevels) {
+        for (const key of Object.keys(next)) {
+          if (baseIds.has(key)) continue;
+          const matching = nextLevels.find((o) => o.id === key);
+          if (!matching || !matching.values.some((v) => v.value === next[key])) delete next[key];
+        }
+      }
+    }
     const { [agent.id]: __, ...others } = all;
     form.set("agents.defaults", Object.keys(next).length ? { ...others, [agent.id]: next } : others);
   };
@@ -994,19 +1132,32 @@ function AgentDefaults({ agent }: { agent: AgentProvider }) {
     <div className={styles.form}>
       {options.map((o) => {
         const fallback = o.values.find((v) => v.value === o.current)?.name;
+        const agentDefault = o.defaultValue ?? o.current;
+        const defaultLabel = fallback
+          ? o.current !== agentDefault
+            ? tx`Default (${fallback})`
+            : tx`Agent's default (${fallback})`
+          : tx("Agent's default");
+        const currentChoice = chosen[o.id] ?? "";
+        const unavailableChoice =
+          currentChoice && !o.values.some((v) => v.value === currentChoice)
+            ? [{ value: currentChoice, label: tx`${currentChoice} (unavailable)`, verbatim: true, disabled: true }]
+            : [];
         return (
           <Row key={o.id} label={o.name} htmlFor={`agent-default-${agent.id}-${o.id}`}>
             <div className={styles.select}>
               <Select
                 id={`agent-default-${agent.id}-${o.id}`}
-                value={chosen[o.id] ?? ""}
+                value={currentChoice}
                 options={[
-                  { value: "", label: fallback ? tx`Agent's default (${fallback})` : tx("Agent's default") },
+                  { value: "", label: defaultLabel },
+                  ...unavailableChoice,
                   ...o.values.map((v) => ({
                     value: v.value,
                     label: v.name,
                     verbatim: true,
                     detail: v.description ?? undefined,
+                    verbatimDetail: true,
                   })),
                 ]}
                 onChange={(value) => choose(o.id, value)}
@@ -1015,6 +1166,11 @@ function AgentDefaults({ agent }: { agent: AgentProvider }) {
           </Row>
         );
       })}
+      {loadingModel && (
+        <p className={styles.rowHint}>
+          <T>Loading model settings…</T>
+        </p>
+      )}
       <p className={styles.rowHint}>
         <T>What you pick on the New Task page wins; these apply until then and after switching agents.</T>
       </p>

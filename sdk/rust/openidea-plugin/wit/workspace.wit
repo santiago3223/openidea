@@ -1,4 +1,4 @@
-package openidea:plugin@1.10.0;
+package openidea:plugin@1.18.0;
 
 interface workspace {
     use types.{error, location};
@@ -103,6 +103,10 @@ interface workspace {
         /// the current call's deadline fails. A closed project is not-found.
         /// Requires `project.read`.
         symbols: func(query: string, limit: u32) -> result<list<symbol-info>, error>;
+        /// Monotonically increasing project state generation (API 1.18).
+        /// Increments on project file changes. Fails with `not-found` when closed.
+        /// Requires `project.read`.
+        generation: func() -> result<u64, error>;
     }
 
     /// Projects open in any window. Requires `project.read`.
@@ -123,8 +127,9 @@ interface editor {
     record open-editor { path: string, language: string, dirty: bool, active: bool }
     /// Only from commands/events of a window. Requires editor.read.
     open-editors: func() -> result<list<open-editor>, error>;
-    /// Open a project file (project.read) or a file in plugin-dir, selecting a range.
-    /// Only from commands/events of a window. Paths follow views.open-location.
+    /// Open a project file (project.read), a file in plugin-dir, or a file in
+    /// the plugin's install directory, selecting a range. Only from
+    /// commands/events of a window. Paths follow views.open-location.
     open: func(path: string, selection: option<range>) -> result<_, error>;
 
     /// Current version and text of an open project document. Unlike
@@ -223,6 +228,21 @@ interface vcs {
     status: func(project: borrow<project>) -> result<option<repository-status>, error>;
     /// Configured remotes (`name`, fetch `url`), in order. Requires `vcs.read`.
     remotes: func(project: borrow<project>) -> result<list<tuple<string, string>>, error>;
+    /// Mapped Git worktree roots within or enclosing this project. Requires vcs.read.
+    roots: func(project: borrow<project>) -> result<list<string>, error>;
+    record repository-info {
+        root: string,
+        /// Resolved path relative to the worktree; empty for its root.
+        relative-path: string,
+        branch: option<string>,
+        commit: option<string>,
+        upstream: option<string>,
+        ahead: u32,
+        remotes: list<tuple<string, string>>,
+    }
+    /// The innermost mapped repository of an existing project file or directory
+    /// (absolute or project-relative), or none outside Git. Requires vcs.read and trust.
+    repository-at: func(project: borrow<project>, path: string) -> result<option<repository-info>, error>;
     /// Fetches all remotes (pruning deleted branches). Requires `vcs.write`.
     /// Long-running: call it inside a task.
     fetch: func(project: borrow<project>) -> result<_, error>;

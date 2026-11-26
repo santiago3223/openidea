@@ -216,6 +216,25 @@ describe("project view modes", () => {
     ).toEqual(["README.md"]);
   });
 
+  it("shows a user scope's files as a pane", () => {
+    store.setScopeView("Changed for FTP");
+    expect(useProjectTree.getState()).toMatchObject({ mode: "scope", scope: "Changed for FTP" });
+    store.setScopeFiles(["/p/src/App.kt", "/p/README.md"]);
+    autoExpand(currentModel());
+    expect(
+      currentModel()
+        .children.get("/p")!
+        .map((n) => n.label),
+    ).toEqual(["src", "README.md"]);
+    expect(modeShows("/p/src/App.kt")).toBe(true);
+    expect(modeShows("/p/src/Other.kt")).toBe(false);
+    // Another scope starts from its own files.
+    store.setScopeView("Other");
+    expect(useProjectTree.getState()).toMatchObject({ mode: "scope", scope: "Other", scopeFiles: [] });
+    setViewMode("project");
+    expect(useProjectTree.getState().mode).toBe("project");
+  });
+
   it("reveals library files through their group nodes", async () => {
     await loadDir("/py/lib/python3.12");
     expect(revealPath("/py/lib/python3.12/os.py")).toBe(true);
@@ -243,7 +262,9 @@ describe("project view modes", () => {
 
   it("shows library folders inside the project in both places, read-only", async () => {
     const site = "/p/.venv/lib/site-packages";
-    for (const dir of ["/p", "/p/.venv", "/p/.venv/lib", site, `${site}/req`]) await loadDir(dir);
+    for (const dir of ["/p", "/p/.venv", "/p/.venv/lib", site, `${site}/req`])
+      // oxlint-disable-next-line no-await-in-loop -- nested folders are listed in order before the model is asserted
+      await loadDir(dir);
     const m = currentModel();
     // Under the project: path keys, read-only from the library root down.
     const venvKids = m.children.get("/p/.venv")!;
@@ -275,9 +296,26 @@ describe("project view modes", () => {
   });
 
   it("expands library folders in their own namespace", async () => {
-    await store.expandAll(pyKey("/p/.venv/lib/site-packages"));
+    const key = pyKey("/p/.venv/lib/site-packages");
+    store.setExpanded(new Set(["\u0000group:externalLibraries", "\u0000group:externalLibraries/< Python 3.12 >"]));
+    store.setSelection(new Set([key]), key);
+    await store.expandSelected();
     const expanded = useProjectTree.getState().expanded;
     expect(expanded.has(pyKey("/p/.venv/lib/site-packages/req"))).toBe(true);
     expect(expanded.has("/p/.venv/lib/site-packages/req")).toBe(false);
+  });
+
+  it("opens only selected file paths in a filtered pane, including overlapping folders", async () => {
+    setOpenFiles(["/p/src/nested/deep/app.ts", "/p/docs/notes/guide.md"]);
+    setViewMode("openFiles");
+    store.setExpanded(new Set(["/p", "/p/src"]));
+    store.setSelection(new Set(["/p/src", "/p/src/nested"]), "/p/src/nested");
+
+    await store.expandSelected();
+
+    expect(useProjectTree.getState().expanded).toEqual(
+      new Set(["/p", "/p/src", "/p/src/nested", "/p/src/nested/deep"]),
+    );
+    expect([...useProjectTree.getState().listings]).toEqual([]);
   });
 });

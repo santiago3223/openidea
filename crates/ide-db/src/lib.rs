@@ -4,6 +4,13 @@
 
 pub mod catalog;
 mod clickhouse;
+mod external_tunnel;
+pub use external_tunnel::stop_external_tunnels_on_exit;
+mod jdbc;
+mod local_settings;
+mod route;
+mod tunnel_approval;
+pub use jdbc::{DbJdbcDriver, jdbc_driver_classes};
 pub mod conn;
 pub mod history;
 mod oracle;
@@ -19,12 +26,12 @@ mod watch;
 pub use watch::SourcesWatch;
 
 pub use catalog::{CatalogDatabase, CatalogSchema, SourceCatalog};
-pub use conn::{Held, Pool, QueryResult, ResultColumn};
+pub use conn::{Held, Pool, QueryResult, ResultColumn, TruncatedCell};
 pub use history::HistoryEntry;
 pub use plan::{PlanNode, PlanProperty};
 pub use source::{
-    DataSource, DbColor, DbDriver, DbIntrospection, DbOptions, DbProperty, DbSnowflake, DbSnowflakeAuth, DbSsh,
-    DbSshAuth, DbSslMode, DbTxMode,
+    DataSource, DbColor, DbDriver, DbExternalTunnel, DbIntrospection, DbOptions, DbProperty, DbSchemaSelection,
+    DbSnowflake, DbSnowflakeAuth, DbSsh, DbSshAuth, DbSslMode, DbTxMode, DbVisibilityChange,
 };
 pub use sql::{CellValue, DbRowEdit, SortKey};
 
@@ -171,6 +178,18 @@ pub struct TableDetails {
     pub triggers: Vec<TriggerInfo>,
 }
 
+/// One object privilege on a table: `grantee` may run `privilege` (`SELECT`, …), granted
+/// by `grantor` (unknown on MySQL), and may grant it on when `grantable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+#[serde(rename = "DbTableGrant")]
+pub struct TableGrant {
+    pub grantee: String,
+    pub grantor: Option<String>,
+    pub privilege: String,
+    pub grantable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 #[serde(rename = "DbCompletionColumn")]
@@ -250,17 +269,14 @@ pub struct Databases {
 /// Connections of one project's data sources, keyed by connection target (see [`split_target`]).
 pub struct DbManager {
     root: PathBuf,
-    pools: Mutex<HashMap<String, Arc<Pool>>>,
-    /// SSH tunnels by data source id, shared by the pools of its databases
-    /// (closed with the last of them).
-    tunnels: Mutex<HashMap<String, Arc<Tunnel>>>,
-    /// Serialises opening tunnels so concurrent connects share one.
-    tunnel_open: tokio::sync::Mutex<()>,
+    pools: Mutex<HashMap<String, Arc<route::ConnectionSlot>>>,
+    routes: route::Routes,
+    local_external_tunnels: bool,
     /// App-wide SSH connections and host-key trust.
     ssh: Arc<SshManager>,
-    saved_passwords: SecretStore,
+    saved_passwords: Arc<SecretStore>,
     /// Directory of the global data sources and their saved passwords ([`DbManager::with_global_sources`]).
-    global: Option<(PathBuf, SecretStore)>,
+    global: Option<(PathBuf, Arc<SecretStore>)>,
     history: Arc<HistoryStore>,
     /// What introspection read of each data source, kept between runs.
     catalogs: catalog::CatalogStore,
@@ -271,6 +287,8 @@ pub struct DbManager {
     /// Manual-commit data sources, each with the connection of its open
     /// transaction (taken by the first statement after a commit / rollback).
     sessions: Mutex<HashMap<String, Session>>,
+    /// Result pages read on from where the previous page stopped, not by running the statement again.
+    cursors: conn::Cursors,
     /// The data sources as last read from disk, for [`DbManager::reconcile_sources`]
     /// (`None` until [`DbManager::watch_sources`]).
     on_disk: Mutex<Option<Vec<DataSource>>>,
@@ -279,6 +297,8 @@ pub struct DbManager {
 type Session = Arc<tokio::sync::Mutex<Option<Held>>>;
 
 const MAX_META_ROWS: usize = 100_000;
+/// Completion columns of the default schema, which are read without the shared cap.
+const MAX_SCHEMA_COMPLETION_ROWS: usize = 1_000_000;
 
 /// Rows of catalog query `q`, run again as [`sql::postgres_legacy`] when a PostgreSQL server's
 /// catalog lacks a column it reads (openGauss, PostgreSQL 9).
@@ -339,7 +359,7 @@ fn group_foreign_keys(rows: Vec<Vec<Option<String>>>, tables: &[CompletionTable]
 /// never contain `:`.
 /// Snowflake is HTTPS to a named host: a tunnel's local end cannot pass its certificate check.
 fn tunneled(driver: DbDriver) -> bool {
-    !matches!(driver, DbDriver::Sqlite | DbDriver::Snowflake)
+    !matches!(driver, DbDriver::Sqlite | DbDriver::Snowflake | DbDriver::Jdbc)
 }
 
 /// The database host and port the SSH host forwards to.
@@ -377,8 +397,8 @@ pub(crate) fn keep_alive(pool: &Arc<Pool>, every: Duration) {
         loop {
             tick.tick().await;
             let Some(p) = pool.upgrade().filter(|p| !p.is_closed()) else { break };
-            if let Err(e) = p.rows(p.ping_sql(), 1).await {
-                tracing::debug!("keep-alive: {}", e.message);
+            if let Err(e) = p.ping().await {
+                tracing::info!("keep-alive: {}", e.message);
             }
         }
     });
@@ -388,7 +408,7 @@ pub(crate) fn keep_alive(pool: &Arc<Pool>, every: Duration) {
 async fn end_session(session: &Session) {
     let held = session.lock().await.take();
     if let Some(mut conn) = held
-        && (conn.command("ROLLBACK").await.is_err() || conn.restore_default().await.is_err())
+        && (conn.finish_manual(false).await.is_err() || conn.restore_default().await.is_err())
     {
         conn.discard().await;
     }
@@ -417,26 +437,27 @@ impl DbManager {
             }
         }
         Self {
-            saved_passwords: SecretStore::new(passwords, &root),
+            saved_passwords: Arc::new(SecretStore::new(passwords, &root)),
             global: None,
             history,
             catalogs,
             recorder,
             root,
             pools: Mutex::default(),
-            tunnels: Mutex::default(),
-            tunnel_open: tokio::sync::Mutex::new(()),
+            routes: Mutex::default(),
+            local_external_tunnels: false,
             ssh,
             session_passwords: Mutex::default(),
             on_disk: Mutex::default(),
             sessions: Mutex::default(),
+            cursors: conn::Cursors::default(),
         }
     }
 
     /// Also lists the global data sources stored in `dir` (the app data directory).
     pub fn with_global_sources(mut self, dir: PathBuf) -> Self {
         let passwords = self.saved_passwords.scoped(&dir);
-        self.global = Some((dir, passwords));
+        self.global = Some((dir, Arc::new(passwords)));
         self
     }
 
@@ -466,11 +487,34 @@ impl DbManager {
         }
     }
 
-    fn store_of(&self, source: &DataSource) -> &SecretStore {
+    fn store_of(&self, source: &DataSource) -> &Arc<SecretStore> {
         match &self.global {
             Some((_, store)) if source.global => store,
             _ => &self.saved_passwords,
         }
+    }
+
+    fn non_password_snowflake(source: &DataSource) -> Option<DbSnowflake> {
+        let settings = match source.driver {
+            DbDriver::Snowflake => source.resolved().map(|source| source.snowflake()).unwrap_or_default(),
+            DbDriver::Jdbc => source.snowflake.clone()?,
+            _ => return None,
+        };
+        (settings.auth != DbSnowflakeAuth::Password).then_some(settings)
+    }
+
+    fn jdbc_password_isolated(&self, source: &DataSource) -> bool {
+        source.driver == DbDriver::Jdbc
+            && (Self::non_password_snowflake(source).is_some()
+                || self
+                    .sources()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|stored| stored.id == source.id && Self::non_password_snowflake(stored).is_some()))
+    }
+
+    fn password_key(&self, source: &DataSource) -> String {
+        if self.jdbc_password_isolated(source) { secrets::jdbc_key(&source.id) } else { source.id.clone() }
     }
 
     /// The connection settings of target `target` ([`DataSource::resolved`]), with
@@ -483,25 +527,25 @@ impl DbManager {
             .find(|s| s.id == id)
             .ok_or_else(|| IdeError::not_found(format!("no data source {id}")))?
             .resolved()?;
-        if let Some(db) = database {
-            // The configured schema belongs to the configured database.
-            if source.driver == DbDriver::Snowflake && !source.database.eq_ignore_ascii_case(db) {
-                source.options.default_schema.clear();
-            }
-            source.database = db.to_owned();
-        }
+        source.select_database(database);
         Ok(source)
     }
 
-    /// Saves the data source list; connections of removed or changed sources are closed.
+    /// Saves the data source list, preserving connections when only visibility rules change.
     /// Global ones (`global`) go to the app-wide list, the others to the project's.
-    pub async fn save_sources(&self, sources: Vec<DataSource>) -> IdeResult<()> {
+    pub async fn save_sources(&self, mut sources: Vec<DataSource>) -> IdeResult<()> {
         if sources.iter().any(|s| s.global && s.plugin_owner.is_some()) {
             return Err(IdeError::invalid("plugin-owned data sources must stay project-scoped"));
         }
         let old = {
             let _guard = plugin::EDIT.lock();
             let old = self.sources().unwrap_or_default();
+            for source in sources.iter_mut().filter(|s| s.driver == DbDriver::Jdbc) {
+                // Retain the credential scope even when URL-only settings supplied the old authenticator.
+                if let Some(settings) = old.iter().find(|s| s.id == source.id).and_then(Self::non_password_snowflake) {
+                    source.snowflake = Some(settings);
+                }
+            }
             let (global, project): (Vec<_>, Vec<_>) = sources.iter().cloned().partition(|s| s.global);
             match &self.global {
                 // Rewritten only when it changes: other projects' windows edit the same file.
@@ -520,9 +564,10 @@ impl DbManager {
         };
         for o in old {
             match sources.iter().find(|s| s.id == o.id) {
-                Some(n) if *n == o => {}
+                Some(n) if o.same_except_visibility(n) => {}
                 gone_or_changed => {
-                    let keys = [o.id.clone(), secrets::ssh_key(&o.id), Self::sso_credential(&o.id)];
+                    let keys =
+                        [o.id.clone(), secrets::jdbc_key(&o.id), secrets::ssh_key(&o.id), Self::sso_credential(&o.id)];
                     match gone_or_changed {
                         None => {
                             self.catalogs.forget(&o.id);
@@ -553,6 +598,31 @@ impl DbManager {
         Ok(())
     }
 
+    /// Updates one scope of a source's visibility against its latest saved rules.
+    pub fn save_source_visibility(&self, id: &str, available: &[String], change: DbVisibilityChange) -> IdeResult<()> {
+        let _guard = plugin::EDIT.lock();
+        let mut sources = source::load(&self.root)?;
+        let scoped_global = self.global.as_ref().filter(|_| !sources.iter().any(|source| source.id == id));
+        if let Some((dir, _)) = scoped_global {
+            sources = source::load_global(dir)?;
+        }
+        let selected = sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .ok_or_else(|| IdeError::not_found(format!("no data source {id}")))?;
+        let previous = selected.introspection.clone();
+        change.apply(&mut selected.introspection, available);
+        if selected.introspection == previous {
+            return Ok(());
+        }
+        if let Some((dir, _)) = scoped_global {
+            source::save_global(dir, &sources)?;
+        } else {
+            source::save(&self.root, &sources)?;
+        }
+        Ok(())
+    }
+
     /// Watches the data source files (the project's and the global one) for edits made
     /// outside the IDE; `on_change` runs on a background thread once they settle, and
     /// should call [`DbManager::reconcile_sources`]. Stops when the result is dropped.
@@ -561,9 +631,9 @@ impl DbManager {
         SourcesWatch::start(&self.root, self.global.as_ref().map(|(dir, _)| dir.as_path()), on_change)
     }
 
-    /// Re-reads the data sources after their files changed on disk: connections of
-    /// removed or changed sources close, as on [`DbManager::save_sources`] (saved
-    /// passwords stay, the source may come back). Returns whether the list the tree
+    /// Re-reads the data sources after their files changed on disk and closes affected
+    /// connections as on [`DbManager::save_sources`] (saved passwords stay, the source
+    /// may come back). Returns whether the list the tree
     /// shows changed, or the files no longer parse (the tree reports the error).
     pub async fn reconcile_sources(&self) -> bool {
         let now = match self.sources() {
@@ -578,7 +648,7 @@ impl DbManager {
             return false;
         }
         for o in &before {
-            if now.iter().find(|s| s.id == o.id) != Some(o) {
+            if now.iter().find(|s| s.id == o.id).is_none_or(|n| !o.same_except_visibility(n)) {
                 self.disconnect_source(&o.id).await;
             }
         }
@@ -588,7 +658,12 @@ impl DbManager {
     /// Remembers `password` for the session, and in the saved passwords when
     /// the data source saves passwords (`None` forgets it).
     pub async fn set_password(&self, id: &str, password: Option<String>, save: bool) -> IdeResult<()> {
-        self.remember(id, id.to_owned(), password, save).await
+        let source = self.sources()?.into_iter().find(|s| s.id == id);
+        let (store, key) = match source.as_ref() {
+            Some(source) => (self.store_of(source), self.password_key(source)),
+            None => (&self.saved_passwords, id.to_owned()),
+        };
+        self.remember(store, key, password, save).await
     }
 
     /// [`DbManager::set_password`] for the SSH password / key passphrase.
@@ -597,13 +672,12 @@ impl DbManager {
         let config = self.sources()?.into_iter().find(|s| s.id == id).and_then(|s| s.ssh).map(|s| s.config);
         if let Some(c) = config.filter(|c| !c.trim().is_empty()) {
             let save = self.ssh.config(&c).map(|c| c.save_secret).unwrap_or(save);
-            self.ssh.set_secret(&c, secret, save);
-            return Ok(());
+            return self.ssh.set_secret(&c, secret, save);
         }
-        self.remember(id, secrets::ssh_key(id), secret, save).await
+        self.remember(self.saved_for(id), secrets::ssh_key(id), secret, save).await
     }
 
-    async fn remember(&self, id: &str, key: String, secret: Option<String>, save: bool) -> IdeResult<()> {
+    async fn remember(&self, store: &SecretStore, key: String, secret: Option<String>, save: bool) -> IdeResult<()> {
         match &secret {
             Some(p) => {
                 self.session_passwords.lock().insert(key.clone(), p.clone());
@@ -612,7 +686,6 @@ impl DbManager {
                 self.session_passwords.lock().remove(&key);
             }
         }
-        let store = self.saved_for(id);
         let result = match (secret, save) {
             (Some(p), true) => store.set(&key, &p),
             _ => {
@@ -634,11 +707,17 @@ impl DbManager {
         if !saved {
             return None;
         }
-        self.store_of(source).get(&key)
+        // The OS may wait for the user to unlock the credential store. A cancelled connection
+        // must be able to stop waiting without starting its helper when the prompt is answered.
+        let store = Arc::clone(self.store_of(source));
+        tokio::task::spawn_blocking(move || store.get(&key)).await.ok().flatten()
     }
 
     async fn password(&self, source: &DataSource) -> Option<String> {
-        match self.secret(source, source.id.clone(), source.driver != DbDriver::Sqlite && source.save_password).await {
+        match self
+            .secret(source, self.password_key(source), source.driver != DbDriver::Sqlite && source.save_password)
+            .await
+        {
             Some(p) => Some(p),
             None => source.url_password(),
         }
@@ -669,36 +748,6 @@ impl DbManager {
         }
     }
 
-    /// Opens the SSH tunnel of `source` when it has one, returning the settings to
-    /// connect with (the tunnel's local end instead of the database host).
-    /// `shared` reuses (or registers) the data source's tunnel for its pools; Test
-    /// Connection opens a private one.
-    async fn endpoint(
-        &self,
-        source: &DataSource,
-        ssh_secret: Option<String>,
-        shared: bool,
-    ) -> IdeResult<(DataSource, Option<Arc<Tunnel>>)> {
-        let Some(ssh) = source.ssh.as_ref().filter(|s| s.enabled && tunneled(source.driver)) else {
-            return Ok((source.clone(), None));
-        };
-        let local = |t: &Tunnel| DataSource { host: "127.0.0.1".into(), port: Some(t.port()), ..source.clone() };
-        let _opening = if shared { Some(self.tunnel_open.lock().await) } else { None };
-        if shared {
-            let existing = self.tunnels.lock().get(&source.id).filter(|t| !t.is_closed()).cloned();
-            if let Some(t) = existing {
-                return Ok((local(&t), Some(t)));
-            }
-        }
-        let session = self.ssh_session(source, ssh, ssh_secret).await?;
-        let (target_host, target_port) = tunnel_target(source);
-        let t = Arc::new(Tunnel::open(session, target_host, target_port).await?);
-        if shared {
-            self.tunnels.lock().insert(source.id.clone(), t.clone());
-        }
-        Ok((local(&t), Some(t)))
-    }
-
     /// The SSH session the tunnel of `source` goes through: its shared SSH configuration's, or one
     /// opened with the settings typed in the data source.
     async fn ssh_session(
@@ -724,7 +773,9 @@ impl DbManager {
         } else {
             if let Some(s) = ssh_secret {
                 let save = self.ssh.config(config)?.save_secret;
-                self.ssh.set_secret(config, Some(s), save);
+                if let Err(e) = self.ssh.set_secret(config, Some(s), save) {
+                    tracing::warn!("could not save the SSH credential: {}", e.message);
+                }
             }
             self.ssh.session(config).await?
         })
@@ -752,23 +803,41 @@ impl DbManager {
         password: Option<String>,
         ssh_secret: Option<String>,
     ) -> IdeResult<String> {
+        if source.external_tunnel.is_some() {
+            return Err(IdeError::invalid("Review the external tunnel in the local Test Connection dialog"));
+        }
+        self.test_connection(source, password, ssh_secret, route::RouteUse::Test).await
+    }
+
+    pub async fn test_external_tunnel(&self, source: &DataSource, password: Option<String>) -> IdeResult<String> {
+        self.external_config(source)?;
+        self.test_connection(source, password, None, route::RouteUse::ReviewedExternalTest).await
+    }
+
+    async fn test_connection(
+        &self,
+        source: &DataSource,
+        password: Option<String>,
+        ssh_secret: Option<String>,
+        purpose: route::RouteUse,
+    ) -> IdeResult<String> {
         let source = &source.resolved()?;
         let password = match password {
             Some(p) => Some(p),
             None => self.password(source).await,
         };
-        let (target, tunnel) = self.endpoint(source, ssh_secret, false).await?;
+        let (target, _tunnel) = self.endpoint(source, ssh_secret, purpose).await?;
         self.restore_sso(source).await;
-        let connected = Pool::connect(&target, password.as_deref(), Some(&self.root)).await;
+        let connected = self.open_pool(&target, password.as_deref(), true).await;
         self.keep_sso(source).await;
-        let pool = connected.map_err(|e| {
-            through_tunnel(
-                e,
-                source,
-                tunnel.is_some().then(|| self.ssh_label(source.ssh.as_ref().expect("tunneled"))).as_deref(),
-            )
-        })?;
+        let pool = connected.map_err(|e| self.connection_error(e, source))?;
+        if let Pool::Jdbc(p) = &pool {
+            let version = p.version.clone();
+            pool.close().await;
+            return Ok(version);
+        }
         let version = match source.driver {
+            DbDriver::Jdbc => unreachable!("JDBC uses driver metadata"),
             DbDriver::Sqlite => "SELECT 'SQLite ' || sqlite_version()",
             DbDriver::Postgres | DbDriver::Clickhouse => "SELECT version()",
             DbDriver::Mysql => "SELECT CONCAT(@@version_comment, ' ', VERSION())",
@@ -782,10 +851,18 @@ impl DbManager {
             _ => pool.rows(version, 1).await,
         };
         pool.close().await;
-        let strict = matches!(source.driver, DbDriver::Clickhouse | DbDriver::Snowflake);
+        let strict = pool.transaction_read_only()
+            || source.external_tunnel.is_some()
+            || matches!(source.driver, DbDriver::Clickhouse | DbDriver::Snowflake);
         let rows = if strict { result? } else { result.unwrap_or_default() };
         let v = rows.into_iter().next().and_then(|r| r.into_iter().next().flatten());
-        Ok(v.unwrap_or_else(|| "Connected".into()))
+        let mut message = v.unwrap_or_else(|| "Connected".into());
+        if pool.transaction_read_only() {
+            message.push_str(
+                "\nRead-only queries use BEGIN READ ONLY because this endpoint rejected the startup setting.",
+            );
+        }
+        Ok(message)
     }
 
     /// Runs `job` with the client tool at `executable` against target `id`, connected like the
@@ -808,20 +885,24 @@ impl DbManager {
         if source.driver != tool.driver() {
             return Err(IdeError::invalid(format!("{} cannot connect to {}", tool.program(), source.name)));
         }
-        self.pool(id).await?;
+        // Keep the same route as the connected pool for the entire tool invocation.
+        let connection = self.connection(id).await?;
+        let target = connection.target(&source);
         let password = self.password(&source).await;
-        // Holding the tunnel keeps it open while the tool runs, even if the tree disconnects.
-        let (target, _tunnel) = self.endpoint(&source, None, true).await?;
-        let prepared = tools::prepare(job, &target, password.as_deref());
-        tools::run(executable, &prepared.args, &prepared.env, cancel, on_output).await
+        let mut prepared = tools::prepare(job, executable, &target, password.as_deref())?;
+        if source.external_tunnel.is_some() {
+            // libpq gives PGHOSTADDR precedence over --host when choosing the TCP peer.
+            prepared.env.push(("PGHOSTADDR".into(), target.host.clone()));
+        }
+        tools::run(executable, &prepared.args, &prepared.env, prepared.input.as_deref(), cancel, on_output).await
     }
 
     /// The command [`DbManager::run_tool`] would run, for the dialogs' preview: the data source's
     /// own host and port (not a tunnel's local end), and no password.
     pub fn tool_preview(&self, id: &str, executable: &std::path::Path, job: &tools::DbToolJob) -> IdeResult<String> {
         let source = self.source(id)?;
-        let prepared = tools::prepare(job, &source, None);
-        Ok(tools::command_line(executable, &prepared.args))
+        let prepared = tools::prepare(job, executable, &source, None)?;
+        Ok(tools::command_line(executable, &prepared.args, job.input()))
     }
 
     /// The PostgreSQL server's `server_version_num` (`150013` for 15.13).
@@ -838,82 +919,35 @@ impl DbManager {
             .ok_or_else(|| IdeError::internal("no server version"))
     }
 
-    pub fn is_connected(&self, id: &str) -> bool {
-        self.pools.lock().contains_key(id)
+    /// Creates a database on the server of data source `id` by running `statement` on the data
+    /// source's own database, after closing the IDE's connections to `template`, the database
+    /// the server copies (PostgreSQL and SQL Server refuse to copy one that has sessions).
+    pub async fn create_database(&self, id: &str, template: &str, statement: &str) -> IdeResult<()> {
+        let id = split_target(id).0;
+        if self.source(id)?.read_only {
+            return Err(IdeError::new(ErrorKind::PermissionDenied, "the data source is read-only"));
+        }
+        self.disconnect(&format!("{id}:{template}")).await;
+        self.pool(id).await?.execute(statement, 0, &CancellationToken::new()).await?;
+        self.remember_statement(id, statement);
+        Ok(())
     }
 
-    /// Connected targets (data source ids, `<id>:<database>`).
-    pub fn connected(&self) -> Vec<String> {
-        self.pools.lock().keys().cloned().collect()
-    }
-
-    /// The pool of target `id`, connecting first if needed.
-    pub async fn pool(&self, id: &str) -> IdeResult<Arc<Pool>> {
-        let (source_id, _) = split_target(id);
-        // A dropped SSH session leaves every pool through it unusable: start over.
-        if self.tunnels.lock().get(source_id).is_some_and(|t| t.is_closed()) {
-            self.disconnect_source(source_id).await;
+    /// Drops `database` of the server of data source `id` by running `statement` on the data
+    /// source's own database, after closing the IDE's connections to `database`.
+    /// Refuses the database the data source connects to and read-only data sources.
+    pub async fn drop_database(&self, id: &str, database: &str, statement: &str) -> IdeResult<()> {
+        let id = split_target(id).0;
+        if self.source(id)?.read_only {
+            return Err(IdeError::new(ErrorKind::PermissionDenied, "the data source is read-only"));
         }
-        if let Some(p) = self.pools.lock().get(id) {
-            return Ok(p.clone());
+        if self.databases(id).await?.current == database {
+            return Err(IdeError::invalid(format!("the data source connects to {database}; it cannot drop it")));
         }
-        let source = self.source(id)?;
-        let password = self.password(&source).await;
-        let (target, tunnel) = self.endpoint(&source, None, true).await?;
-        self.restore_sso(&source).await;
-        let connected = Pool::connect(&target, password.as_deref(), Some(&self.root)).await;
-        self.keep_sso(&source).await;
-        let pool = match connected {
-            Ok(p) => Arc::new(p),
-            Err(e) => {
-                self.drop_unused_tunnel(source_id);
-                return Err(through_tunnel(
-                    e,
-                    &source,
-                    tunnel.is_some().then(|| self.ssh_label(source.ssh.as_ref().expect("tunneled"))).as_deref(),
-                ));
-            }
-        };
-        // Another caller may have connected meanwhile; keep theirs.
-        let kept = self.pools.lock().entry(id.to_owned()).or_insert_with(|| pool.clone()).clone();
-        if !Arc::ptr_eq(&kept, &pool) {
-            // Ours lost the race: close it rather than leave its session open on the server.
-            pool.close().await;
-        } else if let Some(secs) = source.options.keep_alive_secs.filter(|s| *s > 0) {
-            keep_alive(&pool, Duration::from_secs(secs.into()));
-        }
-        Ok(kept)
-    }
-
-    /// Closes the tunnel of `source_id` once none of its targets is connected.
-    fn drop_unused_tunnel(&self, source_id: &str) {
-        let in_use = self.pools.lock().keys().any(|k| split_target(k).0 == source_id);
-        if !in_use {
-            self.tunnels.lock().remove(source_id);
-        }
-    }
-
-    /// Disconnects target `id` (one database of a data source).
-    pub async fn disconnect(&self, id: &str) {
-        // A held connection would keep the pool from closing; manual mode stays on.
-        let session = self.sessions.lock().get(id).cloned();
-        if let Some(s) = session {
-            end_session(&s).await;
-        }
-        let pool = self.pools.lock().remove(id);
-        if let Some(p) = pool {
-            p.close().await;
-        }
-        self.drop_unused_tunnel(split_target(id).0);
-    }
-
-    /// Disconnects every database of data source `id`.
-    pub async fn disconnect_source(&self, id: &str) {
-        let targets: Vec<String> = self.connected().into_iter().filter(|t| split_target(t).0 == id).collect();
-        for t in targets {
-            self.disconnect(&t).await;
-        }
-        self.tunnels.lock().remove(id);
+        self.disconnect(&format!("{id}:{database}")).await;
+        self.pool(id).await?.execute(statement, 0, &CancellationToken::new()).await?;
+        self.remember_statement(id, statement);
+        Ok(())
     }
 
     /// The databases of the server of data source `id` (PostgreSQL), the connected one first.
@@ -1040,7 +1074,10 @@ impl DbManager {
         if let Pool::Snowflake(p) = &*pool {
             return snowflake::meta::schemas(p, system).await;
         }
-        let rows = pool.rows(sql::schemas(pool.driver(), system), MAX_META_ROWS).await?;
+        let rows = match &*pool {
+            Pool::Jdbc(p) => p.metadata(&["schemas"]).await?,
+            _ => pool.rows(sql::schemas(pool.driver(), system), MAX_META_ROWS).await?,
+        };
         Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
     }
 
@@ -1049,7 +1086,10 @@ impl DbManager {
         if let Pool::Snowflake(p) = &*pool {
             return snowflake::meta::tables(p, schema).await;
         }
-        let rows = pool.rows(&sql::tables(pool.driver(), schema), MAX_META_ROWS).await?;
+        let rows = match &*pool {
+            Pool::Jdbc(p) => p.metadata(&["tables", schema]).await?,
+            _ => pool.rows(&sql::tables(pool.driver(), schema), MAX_META_ROWS).await?,
+        };
         Ok(rows
             .into_iter()
             .filter_map(|r| {
@@ -1066,9 +1106,11 @@ impl DbManager {
             return snowflake::meta::table_details(p, schema, table).await;
         }
         let driver = pool.driver();
-        let columns = pool
-            .rows(&sql::columns(driver, schema, table), MAX_META_ROWS)
-            .await?
+        let rows = match &*pool {
+            Pool::Jdbc(p) => p.metadata(&["columns", schema, table]).await?,
+            _ => pool.rows(&sql::columns(driver, schema, table), MAX_META_ROWS).await?,
+        };
+        let columns = rows
             .into_iter()
             .filter_map(|r| {
                 let mut it = r.into_iter();
@@ -1080,6 +1122,9 @@ impl DbManager {
                 Some(ColumnInfo { name, data_type, nullable, default, primary_key })
             })
             .collect();
+        if driver == DbDriver::Jdbc {
+            return Ok(TableDetails { columns, indexes: vec![], foreign_keys: vec![], triggers: vec![] });
+        }
         let mut indexes: Vec<IndexInfo> = Vec::new();
         for r in pool.rows(&sql::indexes(driver, schema, table), MAX_META_ROWS).await? {
             let mut it = r.into_iter();
@@ -1131,6 +1176,28 @@ impl DbManager {
             })
             .collect();
         Ok(TableDetails { columns, indexes, foreign_keys, triggers })
+    }
+
+    /// The object privileges granted on `table`; empty, without a query, on the engines
+    /// [`sql::table_grants`] doesn't cover.
+    pub async fn table_grants(&self, id: &str, schema: &str, table: &str) -> IdeResult<Vec<TableGrant>> {
+        let pool = self.pool(id).await?;
+        let Some(q) = sql::table_grants(pool.driver(), schema, table) else {
+            return Ok(Vec::new());
+        };
+        Ok(pool
+            .rows(&q, MAX_META_ROWS)
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let mut it = r.into_iter();
+                let grantee = it.next().flatten()?;
+                let grantor = it.next().flatten().filter(|g| !g.is_empty());
+                let privilege = it.next().flatten()?.to_ascii_uppercase();
+                let grantable = flag(&it.next().flatten());
+                Some(TableGrant { grantee, grantor, privilege, grantable })
+            })
+            .collect())
     }
 
     /// The routines and sequences of `schema`.
@@ -1240,6 +1307,7 @@ impl DbManager {
             rows.into_iter().filter_map(|r| r.into_iter().nth(i).flatten()).collect()
         };
         match driver {
+            DbDriver::Jdbc => Err(IdeError::invalid("Custom JDBC sources do not provide vendor-specific DDL")),
             DbDriver::Sqlite => {
                 let stmts = cells(pool.rows(&sql::sqlite_ddl(schema, name), MAX_META_ROWS).await?, 0);
                 if stmts.is_empty() {
@@ -1363,12 +1431,34 @@ impl DbManager {
         let pool = self.pool(id).await?;
         let driver = pool.driver();
         let mut tables: Vec<CompletionTable> = Vec::new();
+        if let Pool::Jdbc(p) = &*pool {
+            return self.jdbc_completion(id, p).await;
+        }
+        let default_schema = match sql::current_schema(driver) {
+            None => "main".to_owned(),
+            Some(q) => pool
+                .rows(q, 1)
+                .await?
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next().flatten())
+                .unwrap_or_default(),
+        };
         let rows = match &*pool {
             Pool::Snowflake(p) => {
                 tables = snowflake::meta::completion(p).await?;
                 Vec::new()
             }
-            _ => pool.rows(sql::completion_columns(driver), MAX_META_ROWS).await?,
+            // The default schema is read in full: under a shared row cap, a schema with many
+            // tables lost the columns of the tables sorting last (#6118). Other schemas share the cap.
+            _ if !default_schema.is_empty() => {
+                let only = sql::completion_columns(driver, sql::CompletionScope::Only(&default_schema));
+                let mut rows = pool.rows(&only, MAX_SCHEMA_COMPLETION_ROWS).await?;
+                let rest = sql::completion_columns(driver, sql::CompletionScope::Except(&default_schema));
+                rows.extend(pool.rows(&rest, MAX_META_ROWS).await?);
+                rows
+            }
+            _ => pool.rows(&sql::completion_columns(driver, sql::CompletionScope::All), MAX_META_ROWS).await?,
         };
         for r in rows {
             let mut it = r.into_iter().map(Option::unwrap_or_default);
@@ -1404,16 +1494,6 @@ impl DbManager {
             })
         };
         let foreign_keys = group_foreign_keys(fk_rows, &tables);
-        let default_schema = match sql::current_schema(driver) {
-            None => "main".to_owned(),
-            Some(q) => pool
-                .rows(q, 1)
-                .await?
-                .into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next().flatten())
-                .unwrap_or_default(),
-        };
         Ok(CompletionModel { default_schema, tables, foreign_keys })
     }
 
@@ -1427,6 +1507,22 @@ impl DbManager {
         cancel: &CancellationToken,
     ) -> IdeResult<QueryResult> {
         self.execute_from(id, statement, 0, max_rows, cancel, None).await
+    }
+
+    /// Refuses transaction control anywhere in a guarded console script before running its first statement.
+    pub async fn validate_script(&self, id: &str, statements: &[split::SqlStatement]) -> IdeResult<()> {
+        if statements.len() > 1
+            && self.source(id).is_ok_and(|s| s.driver == DbDriver::Postgres && s.read_only)
+            && self.pool(id).await?.transaction_read_only()
+        {
+            for statement in statements {
+                if let Err(error) = conn::validate_pg_read_only(&statement.text) {
+                    self.finish_transaction(id, false).await?;
+                    return Err(IdeError::invalid(error));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`execute`](Self::execute), reading past the first `skip` rows without keeping
@@ -1451,6 +1547,25 @@ impl DbManager {
             self.remember_statement(id, statement);
         }
         r
+    }
+
+    /// Row number `row` (from 0) of the result of `statement`, whole: what a page shows cut
+    /// short. It leaves the cursor of the result's pages where it stands, and is not recorded
+    /// in the history (the statement already was).
+    pub async fn read_row(
+        &self,
+        id: &str,
+        statement: &str,
+        row: usize,
+        cancel: &CancellationToken,
+        schema: Option<&str>,
+    ) -> IdeResult<QueryResult> {
+        self.run_paged(id, statement, row, 1, cancel, schema, false).await
+    }
+
+    /// Closes the cursor that reads the pages of `statement` on `id` (its result tab was closed).
+    pub fn release_result(&self, id: &str, statement: &str, schema: Option<&str>) {
+        self.cursors.release(&conn::CursorKey::new(id, statement, schema));
     }
 
     fn remember_statement(&self, id: &str, statement: &str) {
@@ -1484,6 +1599,9 @@ impl DbManager {
         schema: Option<&str>,
     ) -> IdeResult<Vec<PlanNode>> {
         let driver = self.pool(id).await?.driver();
+        if driver == DbDriver::Jdbc {
+            return Err(IdeError::invalid("Custom JDBC execution plans are unsupported"));
+        }
         if driver == DbDriver::Oracle {
             // EXPLAIN PLAN writes PLAN_TABLE; the plan is read (and cleaned up) separately.
             let plan_id = format!(
@@ -1522,8 +1640,50 @@ impl DbManager {
         cancel: &CancellationToken,
         schema: Option<&str>,
     ) -> IdeResult<QueryResult> {
+        self.run_paged(id, statement, skip, max_rows, cancel, schema, true).await
+    }
+
+    /// `paging`: whether the page may continue a cursor of `statement` (see `conn::cursor`).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_paged(
+        &self,
+        id: &str,
+        statement: &str,
+        skip: usize,
+        max_rows: usize,
+        cancel: &CancellationToken,
+        schema: Option<&str>,
+        paging: bool,
+    ) -> IdeResult<QueryResult> {
         let pool = self.pool(id).await?;
+        if let Pool::Jdbc(p) = &*pool {
+            return p.query_in_schema(statement, skip, max_rows, cancel, schema).await;
+        }
         let session = self.sessions.lock().get(id).cloned();
+        let protected = pool.transaction_read_only();
+        let cursor = protected || conn::cursor_statement(statement);
+        if !cursor || (protected && skip == 0 && paging) {
+            // A cursor's open statement could keep this one waiting (a lock), and would show data from before it.
+            self.cursors.release_target(id);
+        }
+        if paging && session.is_none() && (skip > 0 || protected) && pool.keeps_cursors() && cursor {
+            let key = conn::CursorKey::new(id, statement, schema);
+            let started = std::time::Instant::now();
+            let page = match self.cursors.resume(&key, skip, max_rows, cancel, protected).await {
+                Some(page) => page,
+                None => {
+                    if protected && skip > 0 {
+                        return Err(IdeError::invalid(
+                            "This read-only result is no longer open at this page. Run the query again.",
+                        ));
+                    }
+                    let mut held = Held::acquire(&pool).await?;
+                    held.apply_context(schema).await?;
+                    self.cursors.start(held, pool.clone(), key, skip, max_rows, cancel).await
+                }
+            };
+            return page.map(|fetched| conn::query_result(statement, fetched, started));
+        }
         let Some(session) = session else {
             if schema.is_none() {
                 return pool.execute_from(statement, skip, max_rows, cancel).await;
@@ -1544,10 +1704,32 @@ impl DbManager {
             return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
         }
         let mut held = session.lock().await;
+        if pool.transaction_read_only() {
+            // Own the session during awaits so a dropped request cannot return an unfinished transaction.
+            let mut conn = match held.take() {
+                Some(conn) => conn,
+                None => {
+                    let mut conn = Held::acquire(&pool).await?;
+                    conn.begin_manual(pool.driver()).await?;
+                    conn
+                }
+            };
+            let result = async {
+                conn.apply_context(schema).await?;
+                conn.execute_from(&pool, statement, skip, max_rows, cancel).await
+            }
+            .await;
+            if result.is_ok() {
+                *held = Some(conn);
+            } else if cancel.is_cancelled() || conn.finish_manual(false).await.is_err() {
+                conn.discard().await;
+            }
+            return result;
+        }
         if held.is_none() {
             let mut conn = Held::acquire(&pool).await?;
             conn.apply_context(schema).await?;
-            conn.command(conn::begin_statement(pool.driver())).await?;
+            conn.begin_manual(pool.driver()).await?;
             *held = Some(conn);
         }
         let conn = held.as_mut().expect("opened above");
@@ -1564,6 +1746,9 @@ impl DbManager {
     /// Switches `id` between auto-commit and manual commit. Leaving manual
     /// mode rolls back what was not committed.
     pub async fn set_manual_commit(&self, id: &str, manual: bool) -> IdeResult<()> {
+        if manual && self.source(id)?.driver == DbDriver::Jdbc {
+            return Err(IdeError::invalid("Custom JDBC manual transactions are unsupported"));
+        }
         if manual {
             if self.source(id)?.driver == DbDriver::Clickhouse {
                 return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
@@ -1583,11 +1768,14 @@ impl DbManager {
         if self.source(id).is_ok_and(|s| s.driver == DbDriver::Clickhouse) {
             return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
         }
+        if self.source(id).is_ok_and(|s| s.driver == DbDriver::Jdbc) {
+            return Err(IdeError::invalid("Custom JDBC manual transactions are unsupported"));
+        }
         let session = self.sessions.lock().get(id).cloned();
         let Some(session) = session else { return Ok(()) };
         let mut held = session.lock().await;
         let Some(mut conn) = held.take() else { return Ok(()) };
-        if let Err(e) = conn.command(if commit { "COMMIT" } else { "ROLLBACK" }).await {
+        if let Err(e) = conn.finish_manual(commit).await {
             // Discarding a Snowflake connection doesn't end its session, which the data source's
             // other targets share: the transaction stays open, so it stays held to be ended again.
             if matches!(conn, conn::Held::Snowflake(..)) {
@@ -1618,8 +1806,22 @@ impl DbManager {
     ) -> IdeResult<TablePage> {
         let details = self.table_details(id, schema, table).await?;
         let pool = self.pool(id).await?;
-        let sql = sql::table_page(pool.driver(), schema, table, filter, sort, offset, limit);
-        let mut result = pool.execute(&sql, limit as usize, cancel).await?;
+        let mut result = if let Pool::Jdbc(p) = &*pool {
+            let q = &p.identifier_quote;
+            let names = [schema, table].into_iter().chain(sort.iter().map(|k| k.column.as_str()));
+            if q.is_empty()
+                && names.into_iter().any(|name| !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            {
+                return Err(IdeError::invalid("This JDBC driver cannot quote the selected identifier"));
+            }
+            let quote = |s: &str| format!("{q}{}{q}", s.replace(q, &format!("{q}{q}")));
+            let name = if schema.is_empty() { quote(table) } else { format!("{}.{}", quote(schema), quote(table)) };
+            let sql = sql::table_select(&name, filter, sort, quote);
+            p.page(&sql, offset, limit, cancel).await?
+        } else {
+            let sql = sql::table_page(pool.driver(), schema, table, filter, sort, offset, limit);
+            pool.execute(&sql, limit as usize, cancel).await?
+        };
         if result.columns.is_empty() {
             result.columns = details
                 .columns
@@ -1632,7 +1834,11 @@ impl DbManager {
 
     /// Applies the table editor's pending changes in one transaction.
     pub async fn apply_edits(&self, id: &str, schema: &str, table: &str, edits: &[DbRowEdit]) -> IdeResult<u64> {
-        if self.source(id)?.driver == DbDriver::Clickhouse {
+        let source = self.source(id)?;
+        if source.read_only {
+            return Err(IdeError::new(ErrorKind::PermissionDenied, "the data source is read-only"));
+        }
+        if source.driver == DbDriver::Clickhouse {
             return Err(IdeError::invalid("ClickHouse table editing is unsupported"));
         }
         let pool = self.pool(id).await?;
@@ -1662,6 +1868,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_tunnel_approval_binds_the_command_destination_and_local_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let name = "forward.exe";
+        #[cfg(not(windows))]
+        let name = "forward";
+        let program = tmp.path().join(name);
+        std::fs::write(&program, b"fixture version 1").unwrap();
+        let app = tmp.path().join("app");
+        let desktop = |root: &Path| manager(root).with_global_sources(app.clone()).with_local_external_tunnels(true);
+        let db = desktop(tmp.path());
+        let other = desktop(&tmp.path().join("other"));
+        let mut source = DataSource {
+            id: "pg".into(),
+            name: "Example PostgreSQL".into(),
+            driver: DbDriver::Postgres,
+            host: "db.example".into(),
+            external_tunnel: Some(DbExternalTunnel {
+                executable: program.to_str().unwrap().into(),
+                arguments: vec!["--listen={localPort}".into(), "{host}:{port}".into()],
+            }),
+            ..Default::default()
+        };
+        assert!(db.check_external_approval(&source).await.is_err());
+        db.approve_external_tunnel(&source).await.unwrap();
+        db.save_sources(vec![source.clone()]).await.unwrap();
+        db.check_external_approval(&db.source("pg").unwrap()).await.unwrap();
+        db.check_external_approval(&source).await.unwrap();
+        assert!(other.check_external_approval(&source).await.is_err());
+        for changed in [
+            DataSource { host: "other.example".into(), ..source.clone() },
+            DataSource { user: "other".into(), ..source.clone() },
+            DataSource { ssl: DbSslMode::Require, ..source.clone() },
+        ] {
+            assert!(db.check_external_approval(&changed).await.is_err());
+        }
+        let mut changed = source.clone();
+        changed.external_tunnel.as_mut().unwrap().arguments.push("--changed".into());
+        assert!(db.check_external_approval(&changed).await.is_err());
+        source.global = true;
+        assert!(db.check_external_approval(&source).await.is_err());
+        db.approve_external_tunnel(&source).await.unwrap();
+        db.save_sources(vec![source.clone()]).await.unwrap();
+        db.check_external_approval(&db.source("pg").unwrap()).await.unwrap();
+        other.check_external_approval(&source).await.unwrap();
+        std::fs::write(&program, b"fixture version 2").unwrap();
+        assert!(db.check_external_approval(&source).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn external_tunnel_rejects_incompatible_modes_and_implicit_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = DataSource {
+            id: "pg".into(),
+            driver: DbDriver::Postgres,
+            external_tunnel: Some(DbExternalTunnel {
+                executable: std::env::current_exe().unwrap().to_str().unwrap().into(),
+                arguments: vec!["{localPort}".into()],
+            }),
+            ..Default::default()
+        };
+        let remote = manager(tmp.path()).with_global_sources(tmp.path().join("app"));
+        assert!(remote.test_external_tunnel(&source, None).await.is_err());
+        let db = remote.with_local_external_tunnels(true);
+        assert!(db.test(&source, None, None).await.is_err());
+        for bad in [
+            DataSource { ssl: DbSslMode::VerifyFull, ..source.clone() },
+            DataSource { url_only: true, ..source.clone() },
+            DataSource { plugin_owner: Some("sample".into()), ..source.clone() },
+            DataSource { driver: DbDriver::Jdbc, ..source.clone() },
+            DataSource { ssh: Some(DbSsh { enabled: true, ..Default::default() }), ..source.clone() },
+        ] {
+            assert!(db.approve_external_tunnel(&bad).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn saved_passwords_stay_off_disk() {
         let tmp = tempfile::tempdir().unwrap();
         manager(tmp.path()).set_password("s1", Some("hunter2-db".into()), true).await.unwrap();
@@ -1674,6 +1957,78 @@ mod tests {
             reopened.secret(&DataSource::default(), secrets::ssh_key("s1"), true).await.as_deref(),
             Some("hunter2-tunnel")
         );
+    }
+
+    #[tokio::test]
+    async fn switching_from_snowflake_key_pair_keeps_the_jdbc_password_separate() -> IdeResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = manager(tmp.path()).with_global_sources(tmp.path().join("global"));
+        let native = DataSource {
+            id: "snowflake".into(),
+            name: "Snowflake".into(),
+            driver: DbDriver::Snowflake,
+            save_password: true,
+            url_only: true,
+            url: "jdbc:snowflake://example.invalid/?authenticator=SNOWFLAKE_JWT".into(),
+            ..Default::default()
+        };
+        db.save_sources(vec![native.clone()]).await?;
+        db.set_password(&native.id, Some("native-passphrase".into()), true).await?;
+        let jdbc = DataSource { driver: DbDriver::Jdbc, url: "jdbc:fixture:".into(), ..native.clone() };
+
+        // Test Connection can use the JDBC draft before the user saves it.
+        assert_eq!(db.password(&jdbc).await, None);
+        assert_eq!(db.password(&native).await.as_deref(), Some("native-passphrase"));
+
+        db.approve_jdbc_source(&jdbc)?;
+        db.save_sources(vec![jdbc.clone()]).await?;
+        assert_eq!(db.password(&db.source(&jdbc.id)?).await, None);
+        db.set_password(&jdbc.id, Some("jdbc-password".into()), true).await?;
+        let reopened = manager(tmp.path()).with_global_sources(tmp.path().join("global"));
+        let saved = reopened.source(&jdbc.id)?;
+        assert_eq!(reopened.password(&saved).await.as_deref(), Some("jdbc-password"));
+        let err = reopened.pool(&jdbc.id).await.err().expect("no JDBC profile installed");
+        assert!(err.message.contains("Select an installed JDBC driver profile"));
+
+        source::save(&reopened.root, std::slice::from_ref(&jdbc))?;
+        let err = reopened.pool(&jdbc.id).await.err().expect("edited settings need approval");
+        assert!(err.message.contains("Review this project's JDBC URL and properties"));
+        source::save(&reopened.root, std::slice::from_ref(&saved))?;
+
+        let global = DataSource { global: true, ..saved };
+        reopened.save_sources(vec![global.clone()]).await?;
+        assert_eq!(reopened.password(&reopened.source(&jdbc.id)?).await.as_deref(), Some("jdbc-password"));
+
+        let native = DataSource { global: true, ..native };
+        reopened.save_sources(vec![native.clone()]).await?;
+        assert_eq!(reopened.password(&native).await.as_deref(), Some("native-passphrase"));
+        reopened.save_sources(Vec::new()).await?;
+        assert_eq!(reopened.password(&native).await, None);
+        assert_eq!(reopened.password(&global).await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn switching_from_snowflake_password_keeps_the_password() -> IdeResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = manager(tmp.path());
+        let native = DataSource {
+            id: "snowflake".into(),
+            name: "Snowflake".into(),
+            driver: DbDriver::Snowflake,
+            save_password: true,
+            url_only: true,
+            url: "jdbc:snowflake://example.invalid/?authenticator=snowflake".into(),
+            ..Default::default()
+        };
+        db.save_sources(vec![native.clone()]).await?;
+        db.set_password(&native.id, Some("existing-password".into()), true).await?;
+        let jdbc = DataSource { driver: DbDriver::Jdbc, url: "jdbc:fixture:".into(), ..native };
+        assert_eq!(db.password(&jdbc).await.as_deref(), Some("existing-password"));
+        db.save_sources(vec![jdbc.clone()]).await?;
+        let reopened = manager(tmp.path());
+        assert_eq!(reopened.password(&reopened.source(&jdbc.id)?).await.as_deref(), Some("existing-password"));
+        Ok(())
     }
 
     #[tokio::test]

@@ -34,7 +34,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "plugin.toml";
 /// The plugin API (engine) version this host implements.
-pub const ENGINE_VERSION: &str = "1.10.0";
+pub const ENGINE_VERSION: &str = "1.18.0";
 /// The 0.1 API, still accepted for contribution-only packages and 0.1 components.
 pub const LEGACY_API: &str = "0.1";
 /// Marketplace categories, in the order they are shown.
@@ -164,9 +164,11 @@ pub const EVENT_KINDS: &[&str] = &[
     "file-saved",
     "files-changed",
     "editor-focused",
+    "caret-moved",
     "action-performed",
     "vcs-changed",
     "problems-changed",
+    "project-closed",
 ];
 
 impl std::fmt::Display for ActivationEvent {
@@ -363,6 +365,9 @@ impl Manifest {
             if matches!(cap, Capability::BuildRead) {
                 self.needs_api(&format!("capability `{cap}`"), 10)?;
             }
+            if matches!(cap, Capability::ClipboardRead) {
+                self.needs_api(&format!("capability `{cap}`"), 11)?;
+            }
             if matches!(cap, Capability::JavaAgent) {
                 return Err(
                     "`java.agent` comes from `[[contributes.javaAgents]]`: remove it from [capabilities]".into()
@@ -398,6 +403,9 @@ impl Manifest {
             }
             if matches!(event, ActivationEvent::Event(kind) if kind == "files-changed") {
                 self.needs_api("`on-event:files-changed`", 3)?;
+            }
+            if matches!(event, ActivationEvent::Event(kind) if kind == "project-closed") {
+                self.needs_api("`on-event:project-closed`", 18)?;
             }
             if !seen.insert(event) {
                 return Err(format!("duplicate activation event {event}"));
@@ -747,6 +755,14 @@ required = [\"lsp:phoxite\"]
     }
 
     #[test]
+    fn the_clipboard_read_capability_needs_api_1_11() {
+        let caps = "[capabilities]\noptional = [\"clipboard.read\"]\n";
+        assert!(err(&format!("{}{caps}", BASE.replace("^1.2", "^1.10"))).contains("new in plugin API 1.11"));
+        let m = Manifest::parse(&format!("{}{caps}", BASE.replace("^1.2", "^1.11"))).unwrap();
+        assert_eq!(m.capabilities.optional, [Capability::ClipboardRead]);
+    }
+
+    #[test]
     fn java_agent_capability_is_not_declared() {
         for list in ["required", "optional"] {
             let caps = format!("[capabilities]\n{list} = [\"java.agent\"]\n");
@@ -947,6 +963,21 @@ mod net_ask_api_tests {
                 } else {
                     assert!(parsed.unwrap_err().contains("new in plugin API 1.6"), "{engine}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn project_closed_event_requires_api_1_18() {
+        for engine in ["^1.17", "^1.18"] {
+            let manifest = format!(
+                "id = 'test'\nname = 'Test'\nversion = '0.1.0'\nwasm = 'plugin.wasm'\nengines.openidea = '{engine}'\nactivation = [\"on-event:project-closed\"]\n"
+            );
+            let parsed = Manifest::parse(&manifest);
+            if engine == "^1.18" {
+                parsed.unwrap();
+            } else {
+                assert!(parsed.unwrap_err().contains("new in plugin API 1.18"), "{engine}");
             }
         }
     }

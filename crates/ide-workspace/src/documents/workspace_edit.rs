@@ -1,6 +1,6 @@
 //! Preflight, rollback and grouped undo for edits spanning documents and files.
 
-use super::{DocState, Documents, RegEntry, disk_len, keys_for};
+use super::{DocState, Documents, RegEntry, keys_for};
 use ide_core::error::ErrorKind;
 use ide_core::{DocId, FileEdit, IdeError, IdeEvent, IdeResult, NullSink, WorkspaceEdit, WorkspaceEditPrecondition};
 use parking_lot::Mutex;
@@ -422,6 +422,8 @@ impl Documents {
         }
         // Validate project rules before path resolution can erase linked components.
         crate::file_ops::validate_workspace_edit_paths(edit)?;
+        // Editors know the paths as the edit named them, before link resolution.
+        let moves = edit.moves();
         let mut edit = normalize_edit(edit)?;
         let captured = !edit.preconditions.is_empty();
         crate::file_ops::expand_workspace_edit(&mut edit)?;
@@ -501,7 +503,7 @@ impl Documents {
                 });
             }
             history.prune(SystemTime::now(), MAX_HISTORY_BYTES, MAX_HISTORY_AGE);
-            self.sink.emit(IdeEvent::WorkspaceEditApplied { id, paths: affected, by_agent });
+            self.sink.emit(IdeEvent::WorkspaceEditApplied { id, paths: affected, moves, by_agent });
         }
         Ok(())
     }
@@ -767,11 +769,18 @@ impl Documents {
                 state.encoding_chosen = before.encoding_chosen;
                 state.has_bom = before.has_bom;
                 state.doc.set_line_ending(before.doc.line_ending());
-                state.disk_mtime = fs::metadata(&state.path).map(|m| ide_vfs::mtime_ms(&m)).unwrap_or(0.0);
-                state.disk_len = disk_len(&state.path);
+                let mtime = fs::metadata(&state.path).map(|m| ide_vfs::mtime_ms(&m)).unwrap_or(0.0);
                 let disk_failed =
                     text_path(&state.path).is_ok_and(|path| failed_paths.iter().any(|failed| path.starts_with(failed)));
                 let dirty = disk_failed || (before.dirty && differs_from_disk(state)?);
+                let disk_conflict = state.disk_conflict;
+                state.synced(mtime);
+                if dirty {
+                    // The restored buffer differs from the file: no text of it is known to be clean,
+                    // and a warned external change must still stop autosave.
+                    state.clean_text = None;
+                    state.disk_conflict = disk_conflict;
+                }
                 self.set_dirty(*id, state, dirty);
                 Ok(())
             });
@@ -806,16 +815,17 @@ impl Documents {
                     return Err(stale(path));
                 }
                 let defaults = self.file_defaults();
+                let native_to_ascii = defaults.native_to_ascii_for(path);
                 let loaded = if state.encoding_chosen {
-                    Self::load_as(path, &state.encoding, state.native_to_ascii)?
+                    Self::load_as(path, &state.encoding, native_to_ascii)?
                 } else {
-                    ide_vfs::load_text_with_fallback(path, defaults.fallback_for(path))?
+                    Self::load_with_defaults(path, &defaults, state.editorconfig.as_ref())?
                 };
+                state.native_to_ascii = native_to_ascii;
                 self.replace_locked(id, state, &loaded.text)?;
                 state.encoding = loaded.encoding;
                 state.has_bom = loaded.has_bom;
-                state.disk_mtime = loaded.mtime_ms;
-                state.disk_len = disk_len(path);
+                state.synced(loaded.mtime_ms);
                 Ok(())
             })?;
         }

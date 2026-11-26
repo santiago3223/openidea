@@ -1,7 +1,7 @@
 /**
  * Pure helpers of the result views: IDEA's local filter and client-side sort
  * of loaded rows, search in the grid, paging of console results, the
- * Aggregates of a selection, and the series of the chart.
+ * Aggregates of a selection, the series of the chart, and how long a statement took.
  */
 import type { Cell } from "./model";
 
@@ -103,20 +103,17 @@ export function distinctValues(
     .slice(0, limit);
 }
 
-/** The new filter after toggling `v` of column `col` (all checked again: no filter). */
-export function toggleFilterValue(
-  filter: LocalFilter,
-  col: number,
-  all: readonly Cell[],
-  v: Cell,
-  checked: boolean,
-): LocalFilter {
+/**
+ * The new filter after checking or unchecking `v` of column `col`: checked values are the ones
+ * shown, and a column with none checked is not filtered (DataGrip's local filter).
+ */
+export function toggleFilterValue(filter: LocalFilter, col: number, v: Cell, checked: boolean): LocalFilter {
   const next = new Map(filter);
-  const current = new Set(filter.get(col) ?? all);
+  const current = new Set(filter.get(col));
   if (checked) current.add(v);
   else current.delete(v);
-  if (all.every((x) => current.has(x))) next.delete(col);
-  else next.set(col, current);
+  if (current.size) next.set(col, current);
+  else next.delete(col);
   return next;
 }
 
@@ -461,4 +458,9 @@ export function pageWindow({ page, pageSize, rows, hasMore, total }: PageState):
 /** A page is read by running the query again: the backend reads past the rows before it and returns only the page. */
 export function pageFetch(page: number, pageSize: number): { maxRows: number; skip: number } {
   return { maxRows: pageSize, skip: page * pageSize };
+}
+
+/** A statement's run time as IDEA shows it: `840 ms`, `3.2 s`. */
+export function formatElapsed(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 }

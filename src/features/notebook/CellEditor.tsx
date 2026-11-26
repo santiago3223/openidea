@@ -12,7 +12,7 @@ import {
 import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import type { NotebookCellDoc } from "@/bindings";
-import { cellEditorExtensions, embeddedEditorExtensions, externalHistory } from "@/editor/api";
+import { adjacentEditor, cellEditorExtensions, embeddedEditorExtensions, externalHistory } from "@/editor/api";
 import { openideaTheme } from "@/editor/core/cm/theme";
 import { openideaHighlightStyle } from "@/editor/core/cm/highlight";
 import { selectionMarks } from "@/editor/core/cm/selectionMarks";
@@ -30,6 +30,13 @@ function languageServices(type: string, doc: NotebookCellDoc | undefined) {
   if (type !== "code" || !doc) return [];
   return cellEditorExtensions({ doc: doc.doc, path: doc.uri, language: "python", uiMode: "Python", readOnly: false });
 }
+
+/** Created once: every `EditorView.theme` call mounts new CSS rules into the document. */
+const CELL_EDITOR_THEME = EditorView.theme({
+  "&.cm-editor": { height: "auto" },
+  // `auto`: past either end of a long cell the wheel scrolls the notebook.
+  "&.cm-editor .cm-scroller": { maxHeight: "640px", overflow: "auto", overscrollBehavior: "auto" },
+});
 
 export function CellEditor({
   session,
@@ -106,7 +113,8 @@ export function CellEditor({
       services.current.of(languageServices(type, initialDoc.current)),
       readonly.current.of(EditorState.readOnly.of(session.getState().frozen)),
       EditorView.lineWrapping,
-      EditorView.theme({ "&.cm-editor": { height: "auto" }, ".cm-scroller": { maxHeight: "640px", overflow: "auto" } }),
+      CELL_EDITOR_THEME,
+      adjacentEditor.of((direction, col) => session.revealAdjacent(id, direction, col)),
       EditorView.contentAttributes.of({
         "aria-label": tx(type === "code" ? "Python cell source" : "Markdown cell source"),
       }),
@@ -115,6 +123,8 @@ export function CellEditor({
       ),
       EditorView.updateListener.of((update) => {
         session.editors.set(id, update.state);
+        // The session puts the caret back here after a backend undo/redo (session.ts history).
+        if (update.focusChanged) session.focusedCell = update.view.hasFocus ? id : null;
         if (update.docChanged && update.transactions.some((tr) => !tr.annotation(external))) {
           session.edit({ type: "setSource", cell: id, source: update.state.doc.toString() });
         }
@@ -139,6 +149,7 @@ export function CellEditor({
     return () => {
       alive = false;
       session.editors.set(id, editor.state);
+      if (session.focusedCell === id) session.focusedCell = null;
       view.current = null;
       editor.destroy();
     };

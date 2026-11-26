@@ -111,6 +111,72 @@ fn sample_price_units() -> Value {
 }
 
 #[test]
+fn parses_an_enabled_auto_only_catalog() {
+    let list = json!({
+        "models": [],
+        "auto": {
+            "defaultTier": "balance",
+            "tiers": [
+                {
+                    "id": "balance",
+                    "displayName": "Standard",
+                    "type": "auto",
+                    "fusionTier": "standard",
+                    "status": { "enabled": true, "pickerVisible": true }
+                },
+                {
+                    "id": "hydrafusion",
+                    "displayName": "High",
+                    "type": "fusion",
+                    "fusionTier": "high",
+                    "status": {
+                        "enabled": false,
+                        "pickerVisible": true,
+                        "reason": "user_not_eligible"
+                    }
+                },
+                {
+                    "id": "fast",
+                    "displayName": "Fast",
+                    "type": "auto",
+                    "status": { "enabled": true, "pickerVisible": false }
+                }
+            ],
+            "providerId": "copilot"
+        },
+        "imageModels": []
+    });
+
+    let catalog = models::parse_catalog(&list, None);
+    assert_eq!(catalog.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["auto"]);
+    assert_eq!(Settings::new(&catalog, &UserDefaults::default()).model, "auto");
+
+    let options =
+        config::parse_options(&models::config_options(&catalog, &Settings::new(&catalog, &UserDefaults::default())));
+    let model = options.iter().find(|option| option.id == MODEL).unwrap();
+    assert_eq!(model.current.as_deref(), Some("auto"));
+    assert_eq!(model.values.iter().map(|value| value.value.as_str()).collect::<Vec<_>>(), ["auto"]);
+}
+
+#[test]
+fn rejects_an_auto_only_catalog_when_every_tier_is_disabled() {
+    let list = json!({
+        "models": [],
+        "auto": {
+            "defaultTier": "balance",
+            "tiers": [
+                {
+                    "id": "balance",
+                    "status": { "enabled": false, "pickerVisible": true }
+                }
+            ]
+        }
+    });
+
+    assert!(models::parse_catalog(&list, None).is_empty());
+}
+
+#[test]
 fn parses_tiered_context_windows_pricing_and_uses_copilots_own_defaults() {
     let catalog = models::parse_catalog(&sample_models_list(), Some(&sample_price_units()));
     assert_eq!(
@@ -684,4 +750,48 @@ async fn stop_ends_a_turn_left_running_only_by_background_shells() {
     let res = tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap().unwrap();
     assert_eq!(res["stopReason"], "cancelled");
     assert!(!server.calls.lock().iter().any(|(m, _)| m == "session.abort"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_new_and_load_forward_staged_skill_directories_and_disabled_skills() {
+    let server =
+        Arc::new(FakeCopilotServer { peer: OnceLock::new(), calls: Mutex::new(Vec::new()), background_shell: false });
+    let updates = Arc::new(CollectUpdates(Mutex::new(Vec::new())));
+    let server_clone = server.clone();
+    let client = attach(updates, move |events| {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        let srv_peer = Peer::connect_framed(br, bw, server_clone.clone(), Framing::ContentLength);
+        let _ = server_clone.peer.set(srv_peer);
+        Ok(Peer::connect_framed(ar, aw, events, Framing::ContentLength))
+    })
+    .unwrap();
+    let _: Value = client.request("initialize", json!({}), None).await.unwrap();
+    let meta = json!({
+        "openidea": {
+            "skills": {
+                "copilotSkillDirectories": ["/farm/task-1/copilot"],
+                "copilotDisabledSkills": ["muted", "off"],
+            }
+        }
+    });
+    let _: Value =
+        client.request("session/new", json!({ "cwd": "/tmp", "mcpServers": [], "_meta": meta }), None).await.unwrap();
+    let _: Value = client
+        .request(
+            "session/load",
+            json!({ "sessionId": "cop-sess-1", "cwd": "/tmp", "mcpServers": [], "_meta": meta }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let calls = server.calls.lock();
+    for method in ["session.create", "session.resume"] {
+        let params = calls.iter().find_map(|(m, p)| (m == method).then_some(p)).expect(method);
+        assert_eq!(params["skillDirectories"], json!(["/farm/task-1/copilot"]), "{method}: {params}");
+        assert_eq!(params["disabledSkills"], json!(["muted", "off"]), "{method}: {params}");
+        assert!(params.get("enableConfigDiscovery").is_none(), "{method} must not auto-enable workspace MCP discovery");
+    }
 }

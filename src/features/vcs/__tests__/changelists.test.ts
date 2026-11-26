@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { ChangelistState, FileStatus } from "@/bindings";
-import { buildChangeTree, planCommit, type ChangeNode, type CheckState } from "../changes";
+import { buildChangeTree, planCommit, type ChangeNode } from "../changes";
 import {
   addList,
+  changedRels,
   checksForList,
   editList,
   initialChangelists,
@@ -13,7 +14,7 @@ import {
   setActiveList,
   syncAssignments,
   validateListName,
-  withCommitDefaults,
+  withListDefaults,
 } from "../changelists";
 
 const fs = (rel: string, staged: FileStatus["staged"], unstaged: FileStatus["unstaged"]): FileStatus => ({
@@ -75,6 +76,14 @@ describe("change list model", () => {
     expect(aside?.files ?? state.files).toEqual(state.files);
     const back = syncAssignments(aside ?? state, ["src/b.ts"]);
     expect((back ?? aside ?? state).files).toEqual({ "src/b.ts": feature });
+  });
+
+  it("keeps restored conflicts assigned to their original lists", () => {
+    const { state, feature } = twoLists();
+    const changed = changedRels([fs("src/b.ts", null, "conflicted")], "/r");
+    expect(changed).toEqual(["src/b.ts"]);
+    const synced = syncAssignments(state, changed) ?? state;
+    expect(synced.files).toEqual({ "src/b.ts": feature });
   });
 
   it("files without an assignment belong to the active list", () => {
@@ -141,34 +150,14 @@ describe("change list model", () => {
 
   it("includes only the active list in a commit by default", () => {
     const { state, feature } = twoLists();
-    const checks = withCommitDefaults(status, "/r", state, new Map(), true);
+    const checks = withListDefaults(status, "/r", state, new Map());
     expect(checks.get("/r/src/b.ts")).toBe("none");
     expect(planCommit(status, checks).included.map((f) => f.relPath)).toEqual(["src/a.ts", "README.md"]);
     // An explicit checkbox wins.
-    const explicit = withCommitDefaults(status, "/r", state, new Map([["/r/src/b.ts", "all" as const]]), true);
+    const explicit = withListDefaults(status, "/r", state, new Map([["/r/src/b.ts", "all" as const]]));
     expect(explicit.get("/r/src/b.ts")).toBe("all");
 
     const only = checksForList(status, "/r", state, feature);
     expect(planCommit(status, only).included.map((f) => f.relPath)).toEqual(["src/b.ts"]);
-  });
-
-  describe("with include-by-default off", () => {
-    const included = (files: FileStatus[], checks = new Map<string, CheckState>()) =>
-      planCommit(files, withCommitDefaults(files, "/r", initialChangelists(), checks, false));
-
-    it("starts unstaged changes unchecked, and an explicit check wins", () => {
-      const files = [fs("a.ts", null, "modified"), fs("gone.ts", null, "deleted")];
-      expect(included(files).included).toEqual([]);
-      const checked = new Map<string, CheckState>([["/r/a.ts", "all"]]);
-      expect(included(files, checked).included.map((f) => f.relPath)).toEqual(["a.ts"]);
-    });
-
-    it("keeps what is already staged, without staging or unstaging anything", () => {
-      const files = [fs("staged.ts", "modified", null), fs("partly.ts", "modified", "modified")];
-      const plan = included(files);
-      expect(plan.included.map((f) => f.relPath)).toEqual(["staged.ts", "partly.ts"]);
-      expect(plan.stage).toEqual([]);
-      expect(plan.exclude).toEqual([]);
-    });
   });
 });

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { executeAction } from "@/platform/actions";
 import { useTx } from "@/platform/i18n";
 import { call, commands, isCancelled, onIdeEvent, type RemoteEntry, type RemoteTarget } from "@/platform/ipc";
-import { useRemoteProgress } from "@/platform/remote";
+import { localGlobalSettings, useRemoteProgress } from "@/platform/remote";
 import { sshLabel, type SshConfigValid, validateRemote } from "@/platform/remoteSettings";
 import { Button, Dialog, Icon, Input, ProgressBar, Select, Spinner } from "@/ui";
 import { openRemoteProject } from "@/workbench/projectWindow";
@@ -33,7 +33,7 @@ function useLocalSshConfigs(): SshConfigValid[] {
   useEffect(() => {
     let live = true;
     const load = () =>
-      void commands.settingsGetGlobal().then(
+      void localGlobalSettings().then(
         (s) => live && setConfigs(validateRemote(s).ssh.configs),
         () => {},
       );
@@ -107,7 +107,13 @@ function ConnectDialog() {
     }
   };
 
-  const options = configs.map((c) => ({ value: c.id, label: c.name.trim() || sshLabel(c), detail: sshLabel(c) }));
+  const options = configs.map((c) => ({
+    value: c.id,
+    verbatim: true,
+    verbatimDetail: true,
+    label: c.name.trim() || sshLabel(c),
+    detail: sshLabel(c),
+  }));
   const ready = !!name && !busy && !!path.trim();
   const connecting = useRemoteProgress((s) => s.progress !== null);
 
@@ -159,7 +165,7 @@ function ConnectDialog() {
             <label className={styles.label}>{tx("WSL distribution:")}</label>
             <Select
               value={distro || null}
-              options={distros.map((d) => ({ value: d, label: d }))}
+              options={distros.map((d) => ({ value: d, verbatim: true, label: d }))}
               onChange={setDistro}
               aria-label={tx("WSL distribution")}
             />

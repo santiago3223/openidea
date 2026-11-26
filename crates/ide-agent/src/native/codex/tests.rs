@@ -473,6 +473,89 @@ fn history_replays_turns() {
     assert_eq!(updates[4]["status"], "completed");
 }
 
+#[test]
+fn viewed_generated_and_attached_images_carry_their_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("shot.png");
+    std::fs::write(&png, b"\x89PNG\r\n").unwrap();
+    let png_path = png.to_str().unwrap();
+    let encoded = "iVBORw0K";
+    let view = json!({"id": "v", "type": "imageView", "path": png_path});
+    assert!(tool_call(&view, false, None, None).unwrap().get("content").is_none());
+    let image = &tool_call(&view, true, None, None).unwrap()["content"][0]["content"];
+    assert_eq!((image["type"].as_str(), image["data"].as_str()), (Some("image"), Some(encoded)));
+    let missing = json!({"id": "v", "type": "imageView", "path": dir.path().join("gone.png")});
+    assert!(tool_call(&missing, true, None, None).unwrap().get("content").is_none());
+    let inline = json!({"id": "g", "type": "imageGeneration", "status": "completed", "result": encoded});
+    let image = &tool_call(&inline, true, None, None).unwrap()["content"][0]["content"];
+    assert_eq!((image["mimeType"].as_str(), image["data"].as_str()), (Some("image/png"), Some(encoded)));
+    let saved =
+        json!({"id": "g", "type": "imageGeneration", "status": "completed", "fileId": "f", "savedPath": png_path});
+    assert_eq!(tool_call(&saved, true, None, None).unwrap()["content"][0]["content"]["data"], encoded);
+
+    let thread = json!({"turns": [{"items": [{"type": "userMessage", "id": "u", "content": [
+        {"type": "image", "url": "data:image/jpeg;base64,/9j/"},
+        {"type": "image", "url": "https://example.com/a.png"},
+        {"type": "localImage", "path": png_path},
+        {"type": "localImage", "path": "/gone.png"}
+    ]}]}]});
+    let contents: Vec<Value> = history(&thread, None).into_iter().map(|u| u["content"].clone()).collect();
+    assert_eq!(contents[0], json!({"type": "image", "mimeType": "image/jpeg", "data": "/9j/"}));
+    assert_eq!(contents[1]["type"], "resource_link");
+    assert_eq!(contents[2], json!({"type": "image", "mimeType": "image/png", "data": encoded}));
+    assert_eq!(contents[3], json!({"type": "text", "text": "/gone.png"}));
+}
+
+#[test]
+fn history_preserves_async_questions_with_stable_answer_ids() {
+    let updates = history(
+        &json!({"turns": [{"items": [{
+            "type": "agentMessage", "id": "call-1", "text": "Which?",
+            "questions": [{"title": "Which?", "options": ["One", "Two"]}, {"title": "Why?"}]
+        }]}]}),
+        None,
+    );
+    let asked = updates.iter().find(|u| u["sessionUpdate"] == "user_question").expect("question update");
+    assert_eq!(asked["id"], "call-1");
+    assert_eq!(asked["questions"][0]["answerKey"], r#"["request_user_input_async","call-1",0]"#);
+    assert_eq!(asked["questions"][0]["options"][1]["label"], "Two");
+    assert_eq!(asked["questions"][1]["options"], json!([]));
+}
+
+#[tokio::test]
+async fn completing_a_streamed_message_still_delivers_its_async_questions() {
+    let shim = Arc::new(CodexShim {
+        runtime: tokio::runtime::Handle::current(),
+        codex: OnceLock::new(),
+        client: OnceLock::new(),
+        state: Mutex::default(),
+        models: tokio::sync::Mutex::new(None),
+        skills: tokio::sync::Mutex::new(()),
+    });
+    shim.state.lock().threads.insert("thread".into(), Thread::default());
+    let client = Arc::new(Client::default());
+    let peer = crate::native::serve(shim.clone(), client.clone());
+    shim.text("thread", &json!({"itemId":"call-1","delta":"Which?"}), "agent_message_chunk", false);
+    shim.item(
+        "thread",
+        &json!({"type":"agentMessage","id":"call-1","text":"Which?",
+        "questions":[{"title":"Which?","options":["One","Two"]}]}),
+        true,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.of("thread").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.text("thread", "agent_message_chunk"), "Which?");
+    assert!(client.of("thread").iter().any(|u| u["sessionUpdate"] == "user_question"));
+    assert!(client.asked.lock().is_empty(), "an asynchronous question must not block on a permission response");
+    peer.kill();
+    shim.client.get().unwrap().kill();
+}
+
 // ---- Transcripts ---------------------------------------------------------------------
 
 /// The ACP client: records updates and answers permission requests in order.
@@ -1796,4 +1879,15 @@ fn skills_become_commands_with_their_invocation_names() {
     assert_eq!(commands[0].name, "$review");
     assert!(skill_commands(&json!({"data": []})).unwrap()["availableCommands"].as_array().unwrap().is_empty());
     assert!(skill_commands(&json!({})).is_none());
+}
+
+#[test]
+fn workspace_roots_join_the_thread_roots() {
+    let params = json!({ "cwd": "/w/api", "mcpServers": [], "additionalDirectories": ["/w/web"] });
+    let mut request = json!({});
+    apply_thread_config(&params, &mut request);
+    assert_eq!(request["runtimeWorkspaceRoots"], json!(["/w/api", "/w/web"]));
+    let mut request = json!({});
+    apply_thread_config(&json!({ "cwd": "/w/api", "mcpServers": [] }), &mut request);
+    assert!(request.get("runtimeWorkspaceRoots").is_none());
 }

@@ -1,21 +1,18 @@
 //! Plugin window commands shared by local IPC and remote RPC.
 
 use super::{
-    CommandAnswer, CommitAnswer, DecorationSet, EventKind, PluginContextKey, PluginEditor, PluginHost, PluginInfo,
-    PluginStatusItem, WorkbenchEvent,
+    ClipboardAnswer, CommandAnswer, CommitAnswer, DecorationSet, EventKind, PluginContextKey, PluginEditor, PluginHost,
+    PluginInfo, PluginStatusItem, WorkbenchEvent,
 };
 use crate::Host;
+use crate::ops::blocking;
 use ide_command::command;
-use ide_core::{IdeError, IdeResult, RequestId};
+use ide_core::{IdeResult, RequestId};
 use ide_plugin::Invocation;
 use ide_workspace::settings::SettingsScope;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| IdeError::internal(e.to_string()))?
-}
 
 /// Runs a plugin command in the context of this window's project and focused editor.
 #[allow(clippy::too_many_arguments)]
@@ -52,6 +49,37 @@ pub async fn plugin_run_command(
         host.end_request(request);
     }
     result
+}
+
+/// Run Anything entries of the plugin declaring `prefix` for the field's `text` (API 1.18).
+#[command(trust = trusted)]
+pub async fn plugin_run_anything_suggest(
+    host: &Host,
+    plugins: &Arc<PluginHost>,
+    window: &str,
+    plugin_id: String,
+    prefix: String,
+    text: String,
+) -> IdeResult<Vec<ide_plugin::RunAnythingItem>> {
+    let (plugins, window_id) = (plugins.clone(), window.to_owned());
+    let root = host.project(window).ok().map(|p| p.root.clone());
+    host.blocking(move || plugins.run_anything_suggest(&plugin_id, &window_id, root, &prefix, &text)).await
+}
+
+/// Runs a Run Anything line starting with the plugin's `prefix` (API 1.18): whether
+/// the plugin claimed it.
+#[command(trust = trusted)]
+pub async fn plugin_run_anything_run(
+    host: &Host,
+    plugins: &Arc<PluginHost>,
+    window: &str,
+    plugin_id: String,
+    prefix: String,
+    line: String,
+) -> IdeResult<bool> {
+    let (plugins, window_id) = (plugins.clone(), window.to_owned());
+    let root = host.project(window).ok().map(|p| p.root.clone());
+    host.blocking(move || plugins.run_anything_run(&plugin_id, &window_id, root, &prefix, &line)).await
 }
 
 /// The UI language (BCP 47) that plugin code reads with `ui.locale()`.
@@ -110,10 +138,16 @@ pub fn plugin_answer_commit(plugins: &Arc<PluginHost>, request_id: String, answe
     plugins.answer_commit(&request_id, answer)
 }
 
-/// The UI reports the focused editor's file (`editor-focused` events).
+/// The UI reports the focused editor's file (`editor-focused` events), with its
+/// caret so plugins can scope line labels without re-reading the document.
 #[command(trust = always)]
-pub fn plugin_set_active_file(plugins: &Arc<PluginHost>, window: &str, path: Option<String>) {
-    plugins.set_active_file(window, path);
+pub fn plugin_set_active_file(
+    plugins: &Arc<PluginHost>,
+    window: &str,
+    path: Option<String>,
+    #[default] editor: Option<PluginEditor>,
+) {
+    plugins.set_active_file(window, path, editor);
 }
 
 /// The invoking window's reply to a plugin command request.
@@ -125,6 +159,18 @@ pub fn plugin_answer_command(
     answer: CommandAnswer,
 ) -> IdeResult<bool> {
     Ok(plugins.answer_command(window, &request_id, answer))
+}
+
+/// This window's clipboard for a plugin's `clipboardRequested`; false when the call no
+/// longer waits or asked another window.
+#[command(trust = trusted)]
+pub fn plugin_answer_clipboard(
+    plugins: &Arc<PluginHost>,
+    window: &str,
+    request_id: String,
+    answer: ClipboardAnswer,
+) -> IdeResult<bool> {
+    Ok(plugins.answer_clipboard(window, &request_id, answer))
 }
 
 /// The project root a `scope` setting applies to (`None`: global).
@@ -170,6 +216,12 @@ pub async fn plugin_program(
 #[command(trust = trusted)]
 pub fn plugin_decoration_sets(plugins: &Arc<PluginHost>) -> BTreeMap<String, Vec<DecorationSet>> {
     plugins.decoration_sets()
+}
+
+/// Every plugin's console highlight rules (later changes arrive as `consoleRulesChanged`).
+#[command(trust = trusted)]
+pub fn plugin_console_rules(plugins: &Arc<PluginHost>) -> BTreeMap<String, Vec<ide_plugin::ConsoleRule>> {
+    plugins.console_rules()
 }
 
 /// Reports exactly one completion from the operation's launching window.
@@ -278,11 +330,13 @@ pub async fn plugin_debug_attach_target(
 
 ide_command::domain!(
     plugins_commands:
+    plugin_answer_clipboard,
     plugin_answer_command,
     plugin_answer_commit,
     plugin_answer_prompt,
     plugin_cancel_task,
     plugin_choose_program,
+    plugin_console_rules,
     plugin_content_tab_action,
     plugin_context_keys,
     plugin_debug_attach_target,
@@ -293,6 +347,8 @@ ide_command::domain!(
     plugin_post_events,
     plugin_prepare_debug_run,
     plugin_program,
+    plugin_run_anything_run,
+    plugin_run_anything_suggest,
     plugin_run_command,
     plugin_select_tests,
     plugin_set_active_file,

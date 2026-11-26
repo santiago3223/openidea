@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunConfig } from "@/platform/ipc";
 import { usePlatform } from "@/platform/platformInfo";
+import { useFlutterDevices } from "@/workbench/flutterDevices";
 import { debugUnsupportedReason, launchConfigFor, withEnvFiles } from "../launch";
 
 const ipc = vi.hoisted(() => {
@@ -36,6 +37,92 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 afterEach(() => usePlatform.setState(originalPlatform));
+
+describe("Flutter device", () => {
+  const device = { platformType: null, category: "desktop", emulator: false, unavailable: null };
+  const flutter = (p: Partial<RunConfig> = {}) =>
+    rc({ kind: "flutter", command: "flutter", args: ["run", "-t", "lib/main.dart"], debugAdapter: "dart", ...p });
+
+  beforeEach(() =>
+    useFlutterDevices.setState({
+      preferred: "macos",
+      list: {
+        status: { kind: "ready" },
+        devices: [
+          { ...device, id: "chrome", name: "Chrome" },
+          { ...device, id: "macos", name: "macOS" },
+        ],
+      },
+    }),
+  );
+  afterEach(() => useFlutterDevices.setState({ preferred: null, list: null }));
+
+  it("debugs on the toolbar's device, through the backend's Flutter check", () => {
+    const launch = launchConfigFor(flutter({ args: ["run", "-t", "lib/app.dart", "--flavor", "dev"] }), "/p");
+    expect(launch?.program).toBe("/p/lib/app.dart");
+    expect(extra(launch)).toEqual({ toolArgs: ["--flavor", "dev"], __flutterDevice: "macos" });
+  });
+
+  it("takes the entry point from the target option, not from any argument ending in .dart", () => {
+    const debug = (...args: string[]) => launchConfigFor(flutter({ args: ["run", ...args] }), "/p");
+    expect(debug("--target=lib/app.dart")?.program).toBe("/p/lib/app.dart");
+    expect(debug("--target", "lib/app.dart")?.program).toBe("/p/lib/app.dart");
+    const define = debug("-t", "lib/main.dart", "--dart-define=CFG=dev.dart");
+    expect(define?.program).toBe("/p/lib/main.dart");
+    expect(extra(define).toolArgs).toEqual(["--dart-define=CFG=dev.dart"]);
+    expect(debug("--dart-define=CFG=dev.dart")?.program).toBe("/p/lib/main.dart");
+  });
+
+  it("keeps a file-scoped Dart configuration's last .dart argument as its entry point", () => {
+    const file = rc({ kind: "dart", command: "dart", args: ["run", "bin/tool.dart"], debugAdapter: "dart" });
+    expect(launchConfigFor(file, "/p")?.program).toBe("/p/bin/tool.dart");
+  });
+
+  it("reads the pinned device from every spelling of the option", () => {
+    const pinned = flutter({ args: ["run", "--device-id=chrome"] });
+    expect(extra(launchConfigFor(pinned, "/p"))).toEqual({ __flutterDevice: "chrome" });
+  });
+
+  it("prefers the device the configuration pins", () => {
+    const pinned = flutter({ args: ["run", "-t", "lib/main.dart", "-d", "chrome"] });
+    expect(extra(launchConfigFor(pinned, "/p"))).toEqual({ __flutterDevice: "chrome" });
+  });
+
+  it("falls back to a connected device when the chosen one is gone", () => {
+    useFlutterDevices.setState({ preferred: "R5C" });
+    expect(extra(launchConfigFor(flutter(), "/p")).__flutterDevice).toBe("chrome");
+  });
+
+  it("attaches on the pinned device, else the toolbar's", () => {
+    const attach = (params: Record<string, string>) =>
+      extra(launchConfigFor(rc({ debugAdapter: "dart", params: { request: "attach", ...params } }), "/p"));
+    expect(attach({}).toolArgs).toEqual(["-d", "macos"]);
+    expect(attach({ device: "chrome" }).toolArgs).toEqual(["-d", "chrome"]);
+  });
+
+  it("debugs the build mode and flavor of the command line", () => {
+    const launch = launchConfigFor(
+      flutter({ args: ["run", "-t", "lib/main.dart", "--profile", "--flavor=dev"] }),
+      "/p",
+    );
+    expect(extra(launch).toolArgs).toEqual(["--profile", "--flavor=dev"]);
+  });
+
+  it("attaches a Flutter configuration with its entry point and attach args", () => {
+    const config = flutter({
+      args: ["run", "-t", "lib/dev.dart", "--flavor=dev"],
+      params: { entry: "lib/dev.dart", flavor: "dev", attachArgs: "--debug-port 9000", request: "attach" },
+    });
+    const launch = launchConfigFor(config, "/p");
+    expect(launch).toMatchObject({ request: "attach", program: "/p/lib/dev.dart" });
+    expect(extra(launch)).toEqual({ __flutter: true, toolArgs: ["-d", "macos", "--debug-port", "9000"] });
+  });
+
+  it("leaves the choice to flutter without a device list", () => {
+    useFlutterDevices.setState({ list: null });
+    expect(launchConfigFor(flutter(), "/p")?.extraJson).toBeNull();
+  });
+});
 
 describe("run config → launch config", () => {
   it("returns null without an adapter", () => {
@@ -162,6 +249,19 @@ describe("run config → launch config", () => {
 
     const django = debug("pdm", ["run", "python", "manage.py", "runserver"]);
     expect(extra(django)).toMatchObject({ django: true, python: ["pdm", "run", "python"] });
+
+    // The manager's own options stay with it; `uv run app.py` / `-m app` start Python directly (#5874).
+    const withOptions = debug("uv", ["run", "--with", "rich", "--no-sync", "main.py", "-v"]);
+    expect(withOptions.program).toBe("/p/main.py");
+    expect(withOptions.args).toEqual(["-v"]);
+    expect(extra(withOptions)).toMatchObject({ python: ["uv", "run", "--with", "rich", "--no-sync", "python"] });
+    expect(extra(withOptions).module).toBeUndefined();
+    const member = debug("uv", ["run", "--project", "member", "--module", "app", "x"]);
+    expect(extra(member)).toMatchObject({ module: "app", python: ["uv", "run", "--project", "member", "python"] });
+    expect(member.args).toEqual(["x"]);
+    const toolWithOptions = debug("uv", ["run", "--frozen", "pytest", "-x"]);
+    expect(extra(toolWithOptions)).toMatchObject({ module: "pytest", python: ["uv", "run", "--frozen", "python"] });
+    expect(toolWithOptions.args).toEqual(["-x"]);
   });
 
   it("debugpy: Windows falls back to python, not the python3 Store alias", () => {
